@@ -10,10 +10,12 @@ open-window detection.
 > your own risk.
 
 <p align="center">
-  <img src="docs/zones-dark.png" width="260" alt="Zones screen, dark mode">
-  <img src="docs/zones-light.png" width="260" alt="Zones screen, light mode">
-  <img src="docs/schedule-dark.png" width="260" alt="Schedule screen">
+  <img src="docs/zones-dark.png" width="200" alt="Zones screen, dark mode">
+  <img src="docs/history-dark.png" width="200" alt="History screen: temperature, target and heating demand of a room">
+  <img src="docs/schedule-dark.png" width="200" alt="Schedule screen">
+  <img src="docs/zones-light.png" width="200" alt="Zones screen, light mode">
 </p>
+<p align="center"><sub>Screenshots made with a simulated home.</sub></p>
 
 - One Python file, **standard library only**: nothing to install besides Python
   or Docker.
