@@ -13,5 +13,7 @@ services:
       AIRZONE_IP: ""
       # Seconds to wait after each command sent to the gateway. Raise it if some changes are ignored.
       # WRITE_GAP: "1.0"
+      # Only behind a reverse proxy: the name you open the app with.
+      # ALLOWED_HOSTS: "heating.example.com"
     volumes:
       - ./data:/data

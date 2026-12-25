@@ -27,7 +27,8 @@ open-window detection.
 
 | Screen | What you can do |
 |---|---|
-| **Zones** | See each zone's room temperature and humidity; turn it on/off; set the target temperature; change the mode (on the main zone). One-tap preset buttons. **Boost** a zone for 30 min to 3 h, after which it goes back exactly as it was. |
+| **Zones** | See each zone's room temperature and humidity, and whether it is really heating or already at temperature; turn it on/off; set the target temperature; change the mode (on the main zone). One-tap preset buttons. **Boost** a zone for 30 min to 3 h, after which it goes back exactly as it was. |
+| **History** | Temperature and target of each room over a day, a week or a month, and how long it asked for heating or cooling each day. |
 | **Presets** | Named sets of actions, e.g. *Comfort* = all zones on at 21 °C. Comes with Comfort, Night, Away and All off; create your own. |
 | **Schedule** | Run an action at a set time on chosen days: apply a preset, turn on (optionally at a temperature), turn off, or change the temperature. Activity log. |
 | **Settings** | Light / dark / automatic appearance; open-window detection; zone order, names and hiding; gateway address; backup and restore. |
@@ -39,6 +40,10 @@ Also:
   when a zone thermostat's batteries run out).
 - **Commands are queued and spaced out** (1 s apart by default), because the
   gateway can ignore a command that arrives too soon after the previous one.
+- **Every change is checked**: the app reads the zones back about 3 seconds
+  later, sends an ignored change again, and tells you if it still didn't work.
+- **Late rather than never**: a schedule missed because the gateway or the app
+  was down runs when it is back, up to 2 hours late.
 
 ## Requirements
 
@@ -108,7 +113,9 @@ or your router's built-in VPN work too.
 ### Presets
 Tap a preset at the top of **Zones**, or **Apply** in **Presets**. Each preset
 line is a zone (or *All zones*), an action (Turn on, Turn off, Set
-temperature) and a temperature. *All zones* lines run first, so a line for a
+temperature) and a temperature, with an optional second one used while the
+system is **cooling** (e.g. *Away* = 16° when heating, 28° when cooling; leave it
+empty to use the same one). *All zones* lines run first, so a line for a
 single zone can override them.
 
 ### Boost
@@ -118,7 +125,33 @@ how it was.
 
 ### Schedules
 Each schedule has a time, days (shortcuts: Weekdays, Weekend, Every day) and an
-action. They follow the server's clock, so set `TZ` correctly.
+action. They follow the server's clock, so set `TZ` correctly. If the gateway
+or the app is down at that moment, the schedule runs as soon as possible, up to
+2 hours late (`CATCH_UP_MINUTES`); after that it is logged as missed.
+
+### Temperatures
+In °C, from 15 to 30°. A zone's own limits, set in the Airzone app, can be
+narrower; the app then uses the nearest temperature the zone accepts.
+
+### Rooms with several air outlets
+Airzone can list each outlet as a zone. The extra ones have no sensor, ignore
+commands and copy the main zone. The app can show them as one room, which then
+gets a single card and a single command:
+- **Suggested:** after you change a room's temperature on its own, the app
+  notices which zones follow it and asks whether they are one room. Nothing
+  changes until you say yes.
+- **By hand:** in **Settings → Zones**, choose the main zone under **Part of**.
+
+A preset or schedule made for an extra outlet shows a warning until you edit it.
+If an outlet stops doing the same as its room for 5 minutes, it is shown and
+controlled separately again, and the app tells you.
+
+### History
+Tap **History** on a zone. The app records every room from the moment this
+version starts, one line every 5 minutes, and keeps 400 days (`HISTORY_DAYS`),
+about 25 MB a year for 6 rooms. "Asking for heat" is what the thermostat
+reports; it isn't a measure of the energy used. The history is not part of the
+backup file: copy `history.db` to keep it.
 
 ### Open-window detection
 Off by default; turn it on in **Settings**.
@@ -152,7 +185,8 @@ minutes while it recovers.
   *All zones* actions still include them), rename them for this app, and
   forget a zone that is permanently gone.
 - **Thermostat connection:** gateway IP and port, with a **Test** button. Once
-  saved here, it takes priority over `AIRZONE_IP`.
+  saved here, it takes priority over `AIRZONE_IP`. Empty the field and save to
+  go back to `AIRZONE_IP`.
 - **Backup:** download settings, presets and schedules as one JSON file, and
   restore it later (also on a new install).
 
@@ -173,6 +207,12 @@ Environment variables (set them in `compose.yaml` under `environment`):
 | `SAMPLE_SECONDS` | `60` | How often temperatures are read for window detection |
 | `LOOP_SECONDS` | `20` | How often schedules, boosts and pauses are checked |
 | `WRITE_GAP` | `1.0` | Seconds to wait after each command sent to the gateway. Raise it if some changes are ignored. |
+| `CONFIRM_DELAY` | `3` | Seconds to wait before reading a change back |
+| `CONFIRM_TIMEOUT` | `8` | Seconds after which a change counts as ignored |
+| `COMMAND_RETRIES` | `2` | How many times an ignored change is sent again |
+| `CATCH_UP_MINUTES` | `120` | How late a missed schedule may still run |
+| `HISTORY_DAYS` | `400` | How many days of history are kept |
+| `ALLOWED_HOSTS` | *(none)* | Only needed behind a reverse proxy: the name(s) you open the app with, separated by commas, e.g. `heating.example.com` |
 
 ### Data files
 
@@ -183,6 +223,9 @@ Environment variables (set them in `compose.yaml` under `environment`):
 | `settings.json` | Gateway address, zone names / order / hidden, window detection settings |
 | `boosts.json`, `windows.json` | Boosts and window pauses currently running |
 | `zones.json` | Every zone seen, with its last readings (keeps offline zones visible) |
+| `runs.json` | When each schedule last ran, to notice missed ones |
+| `history.db` | Temperatures and heating demand (SQLite) |
+| `*.bak`, `*.damaged` | Previous version of a file, used if it gets damaged; copy of a damaged file |
 
 ## Troubleshooting
 
@@ -192,7 +235,8 @@ Environment variables (set them in `compose.yaml` under `environment`):
 | "Thermostat unreachable" | Is the gateway's IP still the same? (Give it a fixed IP / DHCP reservation in your router.) Run the `curl` test above from the machine running the app. `docker compose logs` shows errors. |
 | The `curl` test fails | The Local API may need a firmware update of the gateway. Some users report the gateway stops answering locally when it loses internet access. |
 | One zone shows "Offline" | That zone's thermostat isn't answering the gateway: check its batteries and radio range. |
-| A change is sometimes ignored | Increase `WRITE_GAP` (e.g. `"2"`), then `docker compose up -d`. |
+| "The thermostat ignored the change" | Increase `WRITE_GAP` (e.g. `"2"`), then `docker compose up -d`. |
+| "Add that name to the ALLOWED_HOSTS setting" | The app only accepts changes from its own page. If you open it through a domain name, set `ALLOWED_HOSTS` to that name. |
 | Schedules run at the wrong hour | Set `TZ` in `compose.yaml`, then `docker compose up -d`. |
 
 ## How it works
@@ -213,8 +257,8 @@ yours are very welcome: please open an issue.
 ## Contributing
 
 Issues and pull requests are welcome. Please keep it a single file with no
-dependencies. `CLAUDE.md` contains technical notes on the design and on how to
-test without a real gateway.
+dependencies. `CLAUDE.md` contains technical notes on the design. Run the tests
+(they use a simulated gateway) with `python -m unittest discover tests`.
 
 ## License and credits
 
