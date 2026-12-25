@@ -1,0 +1,16 @@
+# Personal data: gateway address, zone names, schedules
+/data/
+/schedules.json
+/presets.json
+/settings.json
+/boosts.json
+/windows.json
+/zones.json
+/runs.json
+*.bak
+*.damaged
+*.tmp
+airzone-backup-*.json
+.env
+
+__pycache__/

@@ -18,19 +18,26 @@ thermostat address once saved there):
     PORT           Port this app listens on      (default 8080)
     SCHEDULE_FILE  Where schedules are saved     (default schedules.json next to this file)
     DATA_DIR       Where presets, boosts and settings are saved (default: same folder as SCHEDULE_FILE)
+See README.md for the timing settings and ALLOWED_HOSTS.
 """
 import base64
+import http.client
+import ipaddress
 import json
+import math
 import os
 import re
+import shutil
+import sys
 import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
 LISTEN_PORT = int(os.environ.get("PORT", "8080"))
 SCHEDULE_FILE = Path(os.environ.get("SCHEDULE_FILE", Path(__file__).resolve().with_name("schedules.json")))
@@ -40,26 +47,38 @@ BOOST_FILE = DATA_DIR / "boosts.json"
 WINDOW_FILE = DATA_DIR / "windows.json"
 SETTINGS_FILE = DATA_DIR / "settings.json"
 ZONE_FILE = DATA_DIR / "zones.json"   # every zone ever seen, so offline zones stay visible
+RUN_FILE = DATA_DIR / "runs.json"     # schedule id -> time of the last planned run dealt with
 
 LOOP_SECONDS = float(os.environ.get("LOOP_SECONDS", "20"))      # how often schedules/boosts are checked
 SAMPLE_SECONDS = float(os.environ.get("SAMPLE_SECONDS", "60"))  # how often temperatures are recorded
 WRITE_GAP = float(os.environ.get("WRITE_GAP", "1.0"))           # pause after each command sent to the thermostat
+CONFIRM_DELAY = float(os.environ.get("CONFIRM_DELAY", "3"))      # wait before reading a change back (see confirm)
+CONFIRM_TIMEOUT = float(os.environ.get("CONFIRM_TIMEOUT", "8"))  # after this, the change counts as ignored
+COMMAND_RETRIES = int(os.environ.get("COMMAND_RETRIES", "2"))    # how often an ignored change is sent again
+CATCH_UP_MINUTES = float(os.environ.get("CATCH_UP_MINUTES", "120"))  # how late a missed schedule may still run
+ALLOWED_HOSTS = {h.strip().lower() for h in os.environ.get("ALLOWED_HOSTS", "").split(",") if h.strip()}
+MAX_BODY = 1024 * 1024     # largest request accepted from a browser
+SCHEDULE_ATTEMPTS = 3      # tries for a schedule that fails while the thermostat is answering
+MIN_TEMP, MAX_TEMP = 15.0, 30.0   # °C the app accepts; a zone's own limits can be narrower
 WINDOW_COOLDOWN = 15 * 60  # after a pause ends, ignore that zone for 15 min while it warms up again
 HEAT_MODES = {3}           # Airzone mode 3 = Heating
 COOL_MODES = {2}           # Airzone mode 2 = Cooling
 
-ALLOWED_PARAMS = {"on", "setpoint", "mode"}
+MODES = {1, 2, 3, 4, 5, 7}
+
 BOOST_MINUTES = (30, 60, 120, 180)
 
+def _default_preset(preset_id, name, action, setpoint, cool):
+    return {"id": preset_id, "name": name,
+            "rules": [{"zone": "all", "zoneName": "All zones", "action": action,
+                       "setpoint": setpoint, "coolSetpoint": cool}]}
+
+
 DEFAULT_PRESETS = [
-    {"id": "comfort", "name": "Comfort",
-     "rules": [{"zone": "all", "zoneName": "All zones", "action": "on", "setpoint": 21.0}]},
-    {"id": "night", "name": "Night",
-     "rules": [{"zone": "all", "zoneName": "All zones", "action": "setpoint", "setpoint": 18.0}]},
-    {"id": "away", "name": "Away",
-     "rules": [{"zone": "all", "zoneName": "All zones", "action": "setpoint", "setpoint": 16.0}]},
-    {"id": "alloff", "name": "All off",
-     "rules": [{"zone": "all", "zoneName": "All zones", "action": "off", "setpoint": None}]},
+    _default_preset("comfort", "Comfort", "on", 21.0, 24.0),
+    _default_preset("night", "Night", "setpoint", 18.0, 25.0),
+    _default_preset("away", "Away", "setpoint", 16.0, 28.0),
+    _default_preset("alloff", "All off", "off", None, None),
 ]
 
 
@@ -74,9 +93,21 @@ def default_settings():
     }
 
 
-_lock = threading.RLock()
+# Lock order: _op_lock, then _fetch_lock, then _lock / _api_lock. Never the other way round.
+_op_lock = threading.RLock()   # one action (preset, boost, manual change...) at a time
+_fetch_lock = threading.Lock() # pages asking for zones at the same moment share one answer
+_lock = threading.RLock()      # data files and the state below
 _api_lock = threading.Lock()   # one request to the thermostat at a time
 _last_write = 0.0              # time.monotonic() of the last command sent
+_writes = 0                    # number of commands sent
+_expected = {}                 # zone key -> {param: (value, command number)} sent but not confirmed yet
+_page_zones = None             # last answer given to a page (see fetch_for_page)
+_all_systems = set()           # gateway addresses that answer "all systems"
+_one_system = {}               # gateway address -> until when to ask for system 1 only
+_retry_at = {}                 # zone key -> when to try again to end its boost or pause
+_attempts = {}                 # (schedule id, planned time) -> failed tries
+_runs = None                   # contents of RUN_FILE
+_damaged = set()               # damaged files already reported
 _known = None                  # zone key -> {"data": last zone data, "lastSeen": epoch}, in first-seen order
 _known_saved = 0.0
 _offline = set()               # keys of zones missing from the last answer (or all, if unreachable)
@@ -89,50 +120,189 @@ _cooldown = {}   # zone key -> time until which detection is ignored
 
 # ----------------------------------------------------------------- Files ---
 
+class GatewayDown(RuntimeError):
+    """The thermostat can't be reached: worth trying again later."""
+
+
+class CommandError(RuntimeError):
+    """The thermostat refused or ignored a command."""
+
+
+FOLLOWS = "this zone follows another one, change that one instead"
+
+
+class FollowsError(CommandError):
+    """The zone only copies another one (see follows_another)."""
+
+
+def backup_path(path):
+    return path.with_suffix(".bak")
+
+
+def read_json(path, kind):
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, kind):
+        raise ValueError(f"expected a {kind.__name__}")
+    return data
+
+
 def load_json(path, default):
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return default
-    except Exception as e:  # noqa: BLE001
-        print(f"Could not read {path}: {e}")
-        return default
+    """Read a data file. A damaged file is set aside as <name>.damaged, and the
+    previous version (.bak) is used if there is one."""
+    with _lock:
+        try:
+            return read_json(path, type(default))
+        except FileNotFoundError:
+            return default
+        except ValueError as e:   # not JSON, not UTF-8 or not the right kind of data
+            print(f"Could not read {path}: {e}")
+            shutil.copyfile(path, path.with_suffix(".damaged"))
+            data = default
+            try:
+                data = read_json(backup_path(path), type(default))
+                note = "the previous version was restored"
+            except (OSError, ValueError):
+                note = "starting again from an empty one"
+            write_json(path, data)
+            log_activity(f"{path.name} was damaged: {note} (damaged copy kept as {path.stem}.damaged)", False)
+            return data
 
 
-def save_json(path, data):
+def write_json(path, data):
+    """Write a file in one step, and only once it is really on the disk, so a
+    power cut leaves either the old version or the new one."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(json.dumps(data, indent=2))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def save_json(path, data, keep_previous=False):
+    with _lock:
+        if keep_previous and path.exists():
+            try:
+                write_json(backup_path(path), read_json(path, type(data)))
+            except ValueError:
+                pass   # damaged: keep the older .bak
+        write_json(path, data)
+
+
+def keep_valid(path, items, check):
+    """Leave out entries the app can't use (e.g. after editing a file by hand)
+    so that one bad entry can't stop the others."""
+    good = []
+    for item in items:
+        try:
+            check(item)
+            good.append(item)
+        except (AttributeError, KeyError, TypeError, ValueError) as e:
+            with _lock:
+                if path not in _damaged:
+                    _damaged.add(path)
+                    shutil.copyfile(path, path.with_suffix(".damaged"))
+                    log_activity(f"An entry in {path.name} can't be used and is ignored: {e!r} "
+                                 f"(copy kept as {path.stem}.damaged)", False)
+    return good
+
+
+def check_stored_rule(r):
+    if r["action"] not in ("on", "off", "setpoint"):
+        raise ValueError("unknown action")
+    if r["zone"] != "all":
+        split_key(r["zone"])
+    for name in ("setpoint", "coolSetpoint"):
+        if r.get(name) is not None:
+            float(r[name])
+    if r["action"] == "setpoint":
+        float(r["setpoint"])
+    str(r["zoneName"])
+
+
+def check_stored_schedule(s):
+    str(s["id"])
+    datetime.strptime(s["time"], "%H:%M")
+    if not s["days"] or not all(isinstance(d, int) and 0 <= d <= 6 for d in s["days"]):
+        raise ValueError("bad days")
+    if s["action"] == "preset":
+        str(s["presetId"])
+    else:
+        check_stored_rule(s)
+
+
+def check_stored_preset(p):
+    str(p["id"]), str(p["name"])
+    for r in p["rules"]:
+        check_stored_rule(r)
 
 
 def load_schedules():
-    return load_json(SCHEDULE_FILE, [])
+    return keep_valid(SCHEDULE_FILE, load_json(SCHEDULE_FILE, []), check_stored_schedule)
 
 
 def save_schedules(items):
-    save_json(SCHEDULE_FILE, items)
+    save_json(SCHEDULE_FILE, items, keep_previous=True)
 
 
 def load_presets():
     if not PRESET_FILE.exists():
         save_json(PRESET_FILE, DEFAULT_PRESETS)
-    return load_json(PRESET_FILE, [])
+    return keep_valid(PRESET_FILE, load_json(PRESET_FILE, []), check_stored_preset)
 
 
 def save_presets(items):
-    save_json(PRESET_FILE, items)
+    save_json(PRESET_FILE, items, keep_previous=True)
 
 
-def load_settings():
+def add_default_cooling():
+    """Give the built-in presets from before cooling temperatures existed their
+    cooling temperature. Presets the user changed are left alone."""
+    defaults = {p["id"]: p for p in DEFAULT_PRESETS}
+    with _lock:
+        items, changed = load_presets(), False
+        for i, p in enumerate(items):
+            new = defaults.get(p["id"])
+            if new and p["rules"] == [{k: v for k, v in r.items() if k != "coolSetpoint"} for r in new["rules"]]:
+                items[i] = {**p, "rules": [dict(r) for r in new["rules"]]}
+                changed = True
+        if changed:
+            save_presets(items)
+
+
+def saved_settings():
+    """Only what was saved in the app, without the defaults and AIRZONE_IP."""
+    return load_json(SETTINGS_FILE, {})
+
+
+def merge_settings(saved):
     s = default_settings()
-    saved = load_json(SETTINGS_FILE, {})
     for k, v in saved.items():
         if k == "window" and isinstance(v, dict):
             s["window"].update(v)
         else:
             s[k] = v
     return s
+
+
+def load_settings():
+    return merge_settings(saved_settings())
+
+
+def save_settings(saved):
+    save_json(SETTINGS_FILE, saved, keep_previous=True)
+
+
+def drop_env_address(saved):
+    """An address equal to AIRZONE_IP / AIRZONE_PORT isn't stored, so that
+    changing the variable later still works."""
+    env = default_settings()
+    if saved.get("airzoneIp") in ("", env["airzoneIp"]):
+        saved.pop("airzoneIp", None)
+    if saved.get("airzonePort") == env["airzonePort"]:
+        saved.pop("airzonePort", None)
+    return saved
 
 
 def log_activity(text, ok):
@@ -156,11 +326,20 @@ def base_url(ip=None, port=None):
     return f"http://{ip}:{port or s['airzonePort']}/api/v1"
 
 
+def gateway_error(e):
+    """The thermostat's own explanation of an HTTP error, if it gave one."""
+    text = e.read().decode(errors="ignore")
+    try:
+        return "; ".join(str(v) for item in json.loads(text)["errors"] for v in item.values())
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return text.strip()[:200] or str(e)
+
+
 def airzone_request(method, path, body, url=None):
     """Send one request. Requests are queued one at a time, and after each
     command (PUT) the next request waits WRITE_GAP seconds: the gateway can
     drop a command that arrives while it is still applying the previous one."""
-    global _last_write
+    global _last_write, _writes
     data = json.dumps(body).encode()
     req = urllib.request.Request(
         (url or base_url()) + path, data=data, method=method,
@@ -172,43 +351,187 @@ def airzone_request(method, path, body, url=None):
             time.sleep(wait)
         try:
             with urllib.request.urlopen(req, timeout=8) as resp:
-                raw = resp.read().decode() or "{}"
-                return json.loads(raw)
+                answer = json.loads(resp.read().decode() or "{}")
+        except urllib.error.HTTPError as e:
+            raise CommandError(f"Airzone replied {e.code}: {gateway_error(e)}") from e
+        except (OSError, ValueError, http.client.HTTPException) as e:   # no answer, or not a usable one
+            raise GatewayDown(f"The thermostat is not answering ({getattr(e, 'reason', None) or e})") from e
         finally:
             if method == "PUT":
                 _last_write = time.monotonic()
-
-
-def put_zone(system_id, zone_id, on=None, setpoint=None, mode=None):
-    """Change a zone, one parameter per command. Turning on: on, then mode,
-    then temperature. Turning off: temperature and mode first, then off."""
-    steps = [("on", on), ("mode", mode), ("setpoint", setpoint)]
-    if on == 0:
-        steps = [("mode", mode), ("setpoint", setpoint), ("on", on)]
-    for name, value in steps:
-        if value is not None:
-            airzone_request("PUT", "/hvac", {"systemID": system_id, "zoneID": zone_id, name: value})
+                _writes += 1
+    if not isinstance(answer, dict):
+        raise GatewayDown("The thermostat sent an answer the app doesn't understand")
+    if answer.get("errors"):
+        raise CommandError(f"Airzone replied: {answer['errors']}")
+    return answer
 
 
 def fetch_zones(url=None):
-    """Return every zone of every system. Tries 'all systems' first, then system 1."""
+    """Return every zone of every system. Asks for all systems at once; a
+    gateway that refuses is asked for system 1, and only that for an hour."""
     url = url or base_url()   # raises a clear message if no address is set
-    last_error = None
-    for body in ({"systemID": 0, "zoneID": 0}, {"systemID": 1, "zoneID": 0}):
+    error = None
+    for system in ((1,) if time.monotonic() < _one_system.get(url, 0) else (0, 1)):
+        if system == 1 and url in _all_systems:
+            break   # it can list all systems: don't take the others for offline after one bad answer
         try:
-            res = airzone_request("POST", "/hvac", body, url)
-        except Exception as e:  # noqa: BLE001
-            last_error = e
+            res = airzone_request("POST", "/hvac", {"systemID": system, "zoneID": 0}, url)
+        except CommandError as e:
+            error = e
             continue
         zones = []
         if isinstance(res.get("systems"), list):
-            for system in res["systems"]:
-                zones += system.get("data", [])
+            for s in res["systems"]:
+                zones += s.get("data", [])
         elif isinstance(res.get("data"), list):
             zones = res["data"]
         if zones:
+            if system == 0:
+                _all_systems.add(url)
+            elif url not in _one_system or time.monotonic() >= _one_system[url]:
+                _one_system[url] = time.monotonic() + 3600
             return zones
-    raise RuntimeError(f"Could not read zones from Airzone at {url}: {last_error}")
+    _one_system.pop(url, None)
+    raise GatewayDown(f"Could not read zones from Airzone at {url}: {error or 'no zones in the answer'}")
+
+
+def fetch_for_page():
+    """fetch_zones() for the pages. Requests that arrive while another one is
+    being answered share its answer (or its error): otherwise they would queue
+    up behind each other when the thermostat stops answering."""
+    global _page_zones
+    url = base_url()
+    with _fetch_lock:
+        c = _page_zones
+        if not (c and c["url"] == url and c["writes"] == _writes and time.monotonic() - c["at"] < 2):
+            c = {"url": url, "writes": _writes, "zones": None, "error": None}
+            try:
+                c["zones"] = fetch_zones(url)
+            except Exception as e:  # noqa: BLE001
+                c["error"] = e
+            c["at"] = time.monotonic()
+            _page_zones = c
+    if c["error"]:
+        raise c["error"]
+    return [dict(z) for z in c["zones"]]
+
+
+# --------------------------------------------------------------- Commands ---
+# Every change goes through send_commands() then confirm(). After a command the
+# gateway shows the new value at once, goes back to the OLD value after about
+# 1 s, and shows the new one for good after about 3 s. So a change is only
+# checked CONFIRM_DELAY seconds later, and only counts as ignored when it still
+# isn't there after CONFIRM_TIMEOUT. Meanwhile list_zones() shows what was sent.
+
+def send_commands(commands):
+    """Send changes: [(zone key, {"on", "mode", "setpoint"})], one parameter per
+    request. Turning on: on, then mode, then temperature. Turning off:
+    temperature and mode first, then off. Hold _op_lock.
+    Returns (what to confirm, {zone key: error} for refused commands)."""
+    sent, errors = [], {}
+    for key, change in commands:
+        system_id, zone_id = split_key(key)
+        order = ("mode", "setpoint", "on") if change.get("on") == 0 else ("on", "mode", "setpoint")
+        for name in order:
+            value = change.get(name)
+            if value is None:
+                continue
+            try:
+                airzone_request("PUT", "/hvac", {"systemID": system_id, "zoneID": zone_id, name: value})
+            except CommandError as e:
+                errors[key] = str(e)
+                break
+            with _lock:
+                _expected.setdefault(key, {})[name] = (value, _writes)
+            sent.append((key, name, value, _writes))
+    return sent, errors
+
+
+def same_value(a, b):
+    try:
+        return abs(float(a) - float(b)) < 0.05
+    except (TypeError, ValueError):
+        return False
+
+
+def follows_another(key, zones):
+    """One room can have several air outlets, each listed as a zone. The extra
+    ones have no sensor (0°), ignore commands and copy the main one a few
+    seconds later. The gateway doesn't say which, so compare the values."""
+    z = zones.get(key)
+    return bool(z) and not z.get("roomTemp") and any(
+        o.get("roomTemp") and all(o.get(n) == z.get(n) for n in ("on", "setpoint", "mode")) for o in zones.values())
+
+
+def forget_expected(sent):
+    with _lock:
+        for key, name, value, number in sent:
+            if _expected.get(key, {}).get(name) == (value, number):
+                del _expected[key][name]
+                if not _expected[key]:
+                    del _expected[key]
+
+
+def confirm(sent):
+    """Read the zones back until every change is there; send the missing ones
+    again. Returns {zone key: error} for changes that never took effect."""
+    todo, now, following = list(sent), {}, {}
+    try:
+        for attempt in range(COMMAND_RETRIES + 1):
+            start = time.monotonic()
+            time.sleep(CONFIRM_DELAY)
+            while True:
+                with _lock:   # a newer command for the same thing replaces this one
+                    todo = [c for c in todo if _expected.get(c[0], {}).get(c[1]) == (c[2], c[3])]
+                if not todo:
+                    return following
+                try:
+                    now = {zone_key(z): z for z in fetch_zones()}
+                    missing = [c for c in todo if not same_value(now.get(c[0], {}).get(c[1]), c[2])]
+                    forget_expected([c for c in todo if c not in missing])
+                    todo = missing
+                    if not todo:
+                        return following
+                    error = None
+                except GatewayDown as e:
+                    error = e
+                if time.monotonic() - start >= CONFIRM_TIMEOUT:
+                    break
+                time.sleep(min(0.7, CONFIRM_TIMEOUT / 5))
+            if error:
+                raise error
+            copies = [c for c in todo if follows_another(c[0], now)]   # no use sending these again
+            forget_expected(copies)
+            following.update({c[0]: FOLLOWS for c in copies})
+            todo = [c for c in todo if c not in copies]
+            if not todo:
+                return following
+            if attempt < COMMAND_RETRIES:
+                with _op_lock:
+                    with _lock:
+                        todo = [c for c in todo if _expected.get(c[0], {}).get(c[1]) == (c[2], c[3])]
+                    again = {}
+                    for key, name, value, _ in todo:
+                        again.setdefault(key, {})[name] = value
+                    print(f"Not applied by the thermostat, sending again: {again}")
+                    todo, errors = send_commands(list(again.items()))
+                if errors:
+                    return {**following, **errors}
+        return {**following, **{c[0]: "the thermostat ignored the change" for c in todo}}
+    finally:
+        forget_expected(todo)
+
+
+def change_zone(key, change):
+    """Change one zone and make sure it worked. Hold _op_lock."""
+    sent, errors = send_commands([(key, change)])
+    raise_error(key, errors or confirm(sent))
+
+
+def raise_error(key, errors):
+    if errors:
+        raise (FollowsError if errors[key] == FOLLOWS else CommandError)(errors[key])
 
 
 def seen_text(epoch):
@@ -268,11 +591,16 @@ def list_zones(strict=True):
     Returns the list; with strict=False, also returns the gateway error or None."""
     error = None
     try:
-        fresh = fetch_zones()
+        fresh = fetch_zones() if strict else fetch_for_page()
     except Exception as e:  # noqa: BLE001
         if strict:
+            if isinstance(e, GatewayDown):
+                merge_known([])   # every zone counts as offline from now on
             raise
         fresh, error = [], e
+    with _lock:   # changes still on their way: show what was sent, not the old value (see Commands)
+        for z in fresh:
+            z.update({name: value for name, (value, _) in _expected.get(zone_key(z), {}).items()})
     zones = merge_known(fresh)
     if not zones and error:
         raise error
@@ -300,49 +628,112 @@ def split_key(key):
     return int(s), int(z)
 
 
+def clean_temp(value, clamp=False):
+    """A temperature typed by the user, to the nearest half degree."""
+    value = float(value)
+    if not math.isfinite(value):
+        raise ValueError("Enter a valid temperature")
+    value = round(value * 2) / 2
+    if clamp:
+        return min(MAX_TEMP, max(MIN_TEMP, value))
+    if not MIN_TEMP <= value <= MAX_TEMP:
+        raise ValueError(f"Temperature must be between {MIN_TEMP:.0f} and {MAX_TEMP:.0f}°")
+    return value
+
+
 def clamp_setpoint(z, value):
-    lo, hi = z.get("minTemp", 5), z.get("maxTemp", 35)
+    """Keep a temperature inside the zone's own limits (they depend on the mode)."""
+    lo = max(MIN_TEMP, float(z.get("minTemp") or MIN_TEMP))
+    hi = min(MAX_TEMP, float(z.get("maxTemp") or MAX_TEMP))
     return min(hi, max(lo, float(value)))
+
+
+def known_zone(key):
+    with _lock:
+        rec = (_known or {}).get(key)
+        return dict(rec["data"]) if rec else None
 
 
 def update_zone(payload):
     """Manual change from the Zones screen. A manual on/off or temperature
     change also ends an open-window pause on that zone."""
-    system_id = int(payload["systemID"])
-    zone_id = int(payload["zoneID"])
+    key = f"{int(payload['systemID'])}-{int(payload['zoneID'])}"
     change = {}
-    for key, value in payload.items():
-        if key in ALLOWED_PARAMS:
-            change[key] = float(value) if key == "setpoint" else int(value)
+    if payload.get("on") is not None:
+        change["on"] = int(payload["on"])
+        if change["on"] not in (0, 1):
+            raise ValueError("Invalid on/off value")
+    if payload.get("mode") is not None:
+        change["mode"] = int(payload["mode"])
+        if change["mode"] not in MODES:
+            raise ValueError("Invalid mode")
+    if payload.get("setpoint") is not None:
+        change["setpoint"] = clean_temp(payload["setpoint"])
     if not change:
         raise ValueError("Nothing to change")
-    put_zone(system_id, zone_id, **change)
-    if "on" in change or "setpoint" in change:
-        drop_state(WINDOW_FILE, f"{system_id}-{zone_id}")
+    with _op_lock:
+        if known_zone(key) is None:
+            list_zones()
+        z = known_zone(key)
+        if z is None:
+            raise ValueError("Zone not found")
+        if "setpoint" in change and "mode" not in change:
+            change["setpoint"] = clamp_setpoint(z, change["setpoint"])
+        sent, errors = send_commands([(key, change)])
+        if not errors and ("on" in change or "setpoint" in change):
+            drop_state(WINDOW_FILE, key)
+            if load_state(BOOST_FILE).get(key, {}).get("failed"):
+                drop_state(BOOST_FILE, key)   # a boost that never started must not undo this change
+    raise_error(key, errors or confirm(sent))   # outside _op_lock, so another zone can be changed meanwhile
     return {"ok": True}
 
 
-def apply_rule(zones, zone, action, setpoint):
-    """Apply one action (on / off / setpoint) to one zone or to all zones.
-    Any boost or open-window pause on those zones ends: the new action takes over.
-    Offline zones are skipped; returns their names."""
-    targets = zones if zone == "all" else [z for z in zones if zone_key(z) == zone]
-    if not targets:
-        raise RuntimeError("zone not found")
-    skipped = []
-    for z in targets:
-        if z.get("offline"):
-            skipped.append(z.get("name") or f"Zone {z['zoneID']}")
-            continue
-        sp = clamp_setpoint(z, setpoint) if setpoint is not None and action != "off" else None
-        if action == "off":
-            put_zone(z["systemID"], z["zoneID"], on=0)
-        elif action == "on":
-            put_zone(z["systemID"], z["zoneID"], on=1, setpoint=sp)
-        elif sp is not None:
-            put_zone(z["systemID"], z["zoneID"], setpoint=sp)
-        drop_state(BOOST_FILE, zone_key(z))
-        drop_state(WINDOW_FILE, zone_key(z))
+def rule_setpoint(rule, z):
+    """The rule's temperature for what the zone is doing: while cooling, the
+    cooling temperature if there is one. None if the rule has none."""
+    value = rule.get("setpoint")
+    if z.get("mode") in COOL_MODES and rule.get("coolSetpoint") is not None:
+        value = rule["coolSetpoint"]
+    return None if value is None else clamp_setpoint(z, value)
+
+
+def apply_rules(zones, rules):
+    """Apply actions (on / off / setpoint), each to one zone or to all zones;
+    for a zone named twice the later rule wins. Any boost or open-window pause
+    on those zones ends: the new action takes over. Hold _op_lock.
+    Offline zones are skipped; returns their names. One zone that fails doesn't
+    stop the others; the error is raised at the end."""
+    changes, names, skipped = {}, {}, []
+    for rule in rules:
+        targets = [z for z in zones if rule["zone"] in ("all", zone_key(z))]
+        if not targets:
+            raise RuntimeError("zone not found")
+        for z in targets:
+            key = zone_key(z)
+            names[key] = z.get("name") or f"Zone {z['zoneID']}"
+            if z.get("offline"):
+                if names[key] not in skipped:
+                    skipped.append(names[key])
+                continue
+            change = changes.setdefault(key, {})
+            if rule["action"] == "off":
+                change["on"] = 0
+            else:
+                if rule["action"] == "on":
+                    change["on"] = 1
+                sp = rule_setpoint(rule, z)
+                if sp is not None:
+                    change["setpoint"] = sp
+    sent, errors = send_commands(list(changes.items()))
+    errors.update(confirm(sent))
+    named = {rule["zone"] for rule in rules}
+    errors = {k: e for k, e in errors.items() if e != FOLLOWS or k in named}   # normal for "All zones"
+    for key in changes:
+        if key not in errors:
+            drop_state(BOOST_FILE, key)
+            drop_state(WINDOW_FILE, key)
+    if errors:
+        raise CommandError("; ".join(f"{names[k]}: {e}" for k, e in errors.items()))
     return skipped
 
 
@@ -355,7 +746,10 @@ def skipped_note(skipped):
 # and end by putting the zone back to "restore".
 
 def load_state(path):
-    return load_json(path, {})
+    items = load_json(path, {})
+    return {k: b for k, b in items.items()
+            if re.fullmatch(r"\d+-\d+", k) and isinstance(b, dict) and isinstance(b.get("restore"), dict)
+            and isinstance(b.get("until"), (int, float)) and "name" in b}
 
 
 def drop_state(path, key):
@@ -367,52 +761,83 @@ def drop_state(path, key):
             save_json(path, items)
 
 
-def current_restore(key, z):
-    """What the zone should return to: the state saved by a running boost or
-    pause if there is one (and that boost/pause is forgotten), else its state now."""
+def begin_state(path, key, z, item):
+    """Save a new boost or pause BEFORE its commands are sent, so the zone can
+    always be put back, even if they fail or the app stops. If a boost or pause
+    is already running, the new one replaces it but keeps the ORIGINAL state to
+    return to. Returns the replaced one, for fail_state()."""
     with _lock:
-        for path in (BOOST_FILE, WINDOW_FILE):
-            item = load_state(path).get(key)
-            if item:
-                drop_state(path, key)
-                return item["restore"]
-    return {"on": int(z.get("on", 0)), "setpoint": z.get("setpoint")}
+        previous = None
+        for p in (BOOST_FILE, WINDOW_FILE):
+            old = load_state(p).get(key)
+            if old and not previous:
+                previous = (p, old)
+        item["restore"] = previous[1]["restore"] if previous else {"on": int(z.get("on", 0)),
+                                                                   "setpoint": z.get("setpoint")}
+        items = load_state(path)
+        items[key] = item
+        save_json(path, items)
+        drop_state(WINDOW_FILE if path == BOOST_FILE else BOOST_FILE, key)
+    return previous
 
 
-def restore_zone(key, restore):
-    system_id, zone_id = split_key(key)
-    on, setpoint = int(restore.get("on", 0)), restore.get("setpoint")
-    put_zone(system_id, zone_id, on=on, setpoint=setpoint)
-    return "off" if not on else f"{(setpoint or 0):.1f}°"
+def fail_state(path, key, previous):
+    """The commands for a new boost or pause failed: go back to the one that was
+    running, or let the background loop put the zone back as it was."""
+    with _lock:
+        if previous:
+            drop_state(path, key)
+            path, item = previous
+        else:
+            item = {**load_state(path)[key], "until": 0, "failed": True}
+        items = load_state(path)
+        items[key] = item
+        save_json(path, items)
 
 
 def end_state(path, key, label, reason):
-    with _lock:
-        item = load_state(path).get(key)
-    if not item:
-        return
-    state = restore_zone(key, item["restore"])
-    drop_state(path, key)
-    log_activity(f"{label} {item['name']} {reason}: back to {state}", True)
+    with _op_lock:
+        with _lock:
+            item = load_state(path).get(key)
+        if not item:
+            return
+        on, setpoint = int(item["restore"].get("on") or 0), item["restore"].get("setpoint")
+        if setpoint is not None:
+            setpoint = clamp_setpoint(known_zone(key) or {}, setpoint)
+        try:
+            change_zone(key, {"on": on, "setpoint": setpoint})
+        except FollowsError:
+            pass   # nothing to put back: it does what its main zone does
+        drop_state(path, key)
+        _retry_at.pop(key, None)
+    state = "off" if not on else "on" if setpoint is None else f"{setpoint:.1f}°"
+    log_activity(f"{label} {item['name']} {'failed to start' if item.get('failed') else reason}: back to {state}", True)
 
 
 def check_expired(path, label, reason, after=None):
     now = time.time()
     with _lock:
         # A zone that is offline can't be put back yet: wait until it reconnects.
-        expired = [k for k, b in load_state(path).items() if b["until"] <= now and k not in _offline]
-    for key in expired:
+        expired = {k: b for k, b in load_state(path).items()
+                   if b["until"] <= now and k not in _offline and now >= _retry_at.get(k, 0)}
+    for key, item in expired.items():
         try:
             end_state(path, key, label, reason)
-            if after:
+            if after and not item.get("failed"):
                 after(key)
-        except Exception as e:  # noqa: BLE001  (retried on next check)
-            log_activity(f"Ending {label.lower()} on zone {key} failed: {e}", False)
+        except Exception as e:  # noqa: BLE001  (tried again in 2 minutes; only the first failure is logged)
+            if key not in _retry_at:
+                log_activity(f"Ending {label.lower()} on {item['name']} failed, will keep trying: {e}", False)
+            _retry_at[key] = time.time() + 120
+            if isinstance(e, GatewayDown):
+                return
 
 
 def state_for_page(path):
     out = {}
     for key, b in load_state(path).items():
+        if b.get("failed"):
+            continue   # never really started: the zone is about to be put back
         out[key] = {"setpoint": b.get("setpoint"), "drop": b.get("drop"), "direction": b.get("direction", "heat"),
                     "until": datetime.fromtimestamp(b["until"]).strftime("%H:%M"),
                     "minutesLeft": max(0, int((b["until"] - time.time()) // 60))}
@@ -424,22 +849,25 @@ def state_for_page(path):
 def start_boost(key, setpoint, minutes):
     if minutes not in BOOST_MINUTES:
         raise ValueError("Invalid duration")
-    z = next((z for z in list_zones() if zone_key(z) == key), None)
-    if not z:
-        raise ValueError("Zone not found")
-    if z.get("offline"):
-        raise ValueError(f"{z['name']} is offline")
-    target = clamp_setpoint(z, round(float(setpoint) * 2) / 2)
-    restore = current_restore(key, z)   # boosting a boosted or paused zone keeps the ORIGINAL state
-    put_zone(z["systemID"], z["zoneID"], on=1, setpoint=target)
-    with _lock:
-        boosts = load_state(BOOST_FILE)
-        boosts[key] = {"name": z["name"] or f"Zone {z['zoneID']}", "setpoint": target,
-                       "until": time.time() + minutes * 60, "restore": restore}
-        save_json(BOOST_FILE, boosts)
+    setpoint = clean_temp(setpoint)
+    with _op_lock:
+        z = next((z for z in list_zones() if zone_key(z) == key), None)
+        if not z:
+            raise ValueError("Zone not found")
+        if z.get("offline"):
+            raise ValueError(f"{z['name']} is offline")
+        boost = {"name": z["name"] or f"Zone {z['zoneID']}", "setpoint": clamp_setpoint(z, setpoint),
+                 "until": time.time() + minutes * 60}
+        previous = begin_state(BOOST_FILE, key, z, boost)
+        try:
+            change_zone(key, {"on": 1, "setpoint": boost["setpoint"]})
+        except Exception:
+            fail_state(BOOST_FILE, key, previous)
+            raise
+        _retry_at.pop(key, None)
     _history.pop(key, None)
-    log_activity(f"Boost {boosts[key]['name']}: {target:.1f}° for {minutes} min", True)
-    return boosts[key]
+    log_activity(f"Boost {boost['name']}: {boost['setpoint']:.1f}° for {minutes} min", True)
+    return boost
 
 
 # ---------------------------------------------------- Open-window detection ---
@@ -447,16 +875,17 @@ def start_boost(key, setpoint, minutes):
 def start_window_pause(z, change, direction, cfg):
     """direction "heat": the room cooled down while heating; "cool": it warmed up while cooling."""
     key = zone_key(z)
-    restore = current_restore(key, z)
-    put_zone(z["systemID"], z["zoneID"], on=0)
-    with _lock:
-        items = load_state(WINDOW_FILE)
-        items[key] = {"name": z["name"] or f"Zone {z['zoneID']}", "until": time.time() + cfg["pause"] * 60,
-                      "restore": restore, "drop": round(change, 1), "direction": direction}
-        save_json(WINDOW_FILE, items)
+    item = {"name": z["name"] or f"Zone {z['zoneID']}", "until": time.time() + cfg["pause"] * 60,
+            "drop": round(change, 1), "direction": direction}
+    previous = begin_state(WINDOW_FILE, key, z, item)
+    try:
+        change_zone(key, {"on": 0})
+    except Exception:
+        fail_state(WINDOW_FILE, key, previous)
+        raise
     _history.pop(key, None)
     what, paused = ("dropped", "heating") if direction == "heat" else ("rose", "cooling")
-    log_activity(f"Open window? {items[key]['name']} {what} {change:.1f}° in {cfg['minutes']} min: "
+    log_activity(f"Open window? {item['name']} {what} {change:.1f}° in {cfg['minutes']} min: "
                  f"{paused} paused {cfg['pause']} min", True)
 
 
@@ -467,8 +896,9 @@ def after_window(key):
 
 def zone_direction(z):
     """"heat" if the zone is on and heating, "cool" if on and cooling, else None.
-    Auto, Fan, Dry and Stop are not watched."""
-    if z.get("offline") or not z.get("on") or z.get("roomTemp") is None:
+    Auto, Fan, Dry and Stop are not watched, nor zones without a reading (the
+    gateway reports 0° for those, which would look like a sudden drop)."""
+    if z.get("offline") or not z.get("on") or not z.get("roomTemp"):
         return None
     if z.get("mode") in HEAT_MODES:
         return "heat"
@@ -480,6 +910,11 @@ def zone_direction(z):
 def monitor_tick():
     """Record each heating or cooling zone's temperature, and pause it when the
     room moves fast the wrong way: falling while heating, rising while cooling."""
+    with _op_lock:
+        _monitor_tick()
+
+
+def _monitor_tick():
     cfg = load_settings()["window"]
     zones = list_zones()
     now = time.time()
@@ -505,10 +940,11 @@ def monitor_tick():
             _drops[key] = None
             continue
         temps = [v for _, v in hist]
-        change = (max(temps) - temps[-1]) if direction == "heat" else (temps[-1] - min(temps))
-        _drops[key] = round(change, 1)
+        # Rounded: 16.4 - 15.4 is 0.9999999999999982 for a computer.
+        change = round((max(temps) - temps[-1]) if direction == "heat" else (temps[-1] - min(temps)), 1)
+        _drops[key] = change
         watched = cfg["enabled"] and cfg["zones"].get(key, True)
-        if watched and change >= cfg["drop"] and now >= _cooldown.get(key, 0):
+        if watched and change >= round(cfg["drop"], 1) and now >= _cooldown.get(key, 0):
             try:
                 start_window_pause(z, change, direction, cfg)
             except Exception as e:  # noqa: BLE001
@@ -521,7 +957,8 @@ def monitor_tick():
 
 def monitor_for_page():
     out = {}
-    for key, hist in _history.items():
+    for key, hist in list(_history.items()):   # copies: the background thread may be changing them
+        hist = list(hist)
         out[key] = {"drop": _drops.get(key), "direction": _directions.get(key),
                     "minutes": round((hist[-1][0] - hist[0][0]) / 60) if hist else 0}
     return out
@@ -529,31 +966,28 @@ def monitor_for_page():
 
 # ---------------------------------------------------------------- Presets ---
 
-def clean_rule(r):
+def clean_rule(r, clamp=False):
     zone = str(r.get("zone", "all"))
     if zone != "all" and not re.fullmatch(r"\d+-\d+", zone):
         raise ValueError("Invalid zone")
     action = r.get("action")
     if action not in ("on", "off", "setpoint"):
         raise ValueError("Invalid action")
-    setpoint = r.get("setpoint")
-    if setpoint in ("", None) or action == "off":
-        setpoint = None
-    else:
-        setpoint = round(float(setpoint) * 2) / 2
-        if not 5 <= setpoint <= 35:
-            raise ValueError("Temperature must be between 5 and 35")
+    setpoint, cool = (None if action == "off" or r.get(k) in ("", None) else clean_temp(r[k], clamp)
+                      for k in ("setpoint", "coolSetpoint"))
+    if action == "on" and setpoint is None and cool is not None:
+        raise ValueError("Enter the heating temperature too, or leave both empty")
     if action == "setpoint" and setpoint is None:
         raise ValueError("Enter a temperature for each 'set temperature' line")
     name = str(r.get("zoneName") or ("All zones" if zone == "all" else "Zone " + zone))[:60]
-    return {"zone": zone, "zoneName": name, "action": action, "setpoint": setpoint}
+    return {"zone": zone, "zoneName": name, "action": action, "setpoint": setpoint, "coolSetpoint": cool}
 
 
-def clean_preset(p):
+def clean_preset(p, clamp=False):
     name = str(p.get("name", "")).strip()[:40]
     if not name:
         raise ValueError("Give the preset a name")
-    rules = [clean_rule(r) for r in p.get("rules", [])][:20]
+    rules = [clean_rule(r, clamp) for r in p.get("rules", [])][:20]
     if not rules:
         raise ValueError("Add at least one line")
     return {"id": str(p.get("id") or uuid.uuid4().hex[:8]), "name": name, "rules": rules}
@@ -564,13 +998,9 @@ def apply_preset(preset_id):
         preset = next((p for p in load_presets() if p["id"] == preset_id), None)
     if not preset:
         raise RuntimeError("preset not found")
-    zones = list_zones()
-    skipped = []
-    # "All zones" lines first, so lines for a single zone can override them.
-    for r in sorted(preset["rules"], key=lambda r: r["zone"] != "all"):
-        for name in apply_rule(zones, r["zone"], r["action"], r.get("setpoint")):
-            if name not in skipped:
-                skipped.append(name)
+    with _op_lock:
+        # "All zones" lines first, so lines for a single zone can override them.
+        skipped = apply_rules(list_zones(), sorted(preset["rules"], key=lambda r: r["zone"] != "all"))
     return preset, skipped
 
 
@@ -582,7 +1012,7 @@ def preset_name(preset_id):
 
 # -------------------------------------------------------------- Schedules ---
 
-def clean_schedule(s, presets=None):
+def clean_schedule(s, presets=None, clamp=False):
     """Validate a schedule sent by the page and return a clean copy."""
     t = str(s.get("time", ""))
     if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", t):
@@ -597,9 +1027,10 @@ def clean_schedule(s, presets=None):
         known = presets if presets is not None else load_presets()
         if not any(p["id"] == preset_id for p in known):
             raise ValueError("Pick a preset")
-        out.update({"zone": "all", "zoneName": "", "action": "preset", "setpoint": None, "presetId": preset_id})
+        out.update({"zone": "all", "zoneName": "", "action": "preset", "setpoint": None, "coolSetpoint": None,
+                    "presetId": preset_id})
         return out
-    out.update(clean_rule(s))
+    out.update(clean_rule(s, clamp))
     return out
 
 
@@ -609,6 +1040,8 @@ def describe(s):
     what = {"on": "turn on", "off": "turn off", "setpoint": "set temperature"}[s["action"]]
     if s.get("setpoint") is not None:
         what += f" at {s['setpoint']:.1f}°" if s["action"] == "on" else f" to {s['setpoint']:.1f}°"
+        if s.get("coolSetpoint") is not None:
+            what += f" ({s['coolSetpoint']:.1f}° when cooling)"
     return f"{s['time']} {s['zoneName']}: {what}"
 
 
@@ -617,7 +1050,8 @@ def run_schedule(s):
     A schedule for one single zone that is offline counts as failed."""
     if s["action"] == "preset":
         return apply_preset(s["presetId"])[1]
-    skipped = apply_rule(list_zones(), s["zone"], s["action"], s.get("setpoint"))
+    with _op_lock:
+        skipped = apply_rules(list_zones(), [s])
     if skipped and s["zone"] != "all":
         raise RuntimeError(f"{skipped[0]} is offline")
     return skipped
@@ -625,11 +1059,12 @@ def run_schedule(s):
 
 # --------------------------------------------------------------- Settings ---
 
-def clean_settings(p):
-    """Validate a partial settings update and return the full new settings."""
-    s = load_settings()
+def clean_settings(p, saved=None):
+    """Validate a partial settings update and return everything to save."""
+    s = dict(saved_settings() if saved is None else saved)
+    s["window"] = merge_settings(s)["window"]
     if "airzoneIp" in p:
-        ip = str(p["airzoneIp"]).strip()
+        ip = str(p["airzoneIp"]).strip() or default_settings()["airzoneIp"]   # empty: back to AIRZONE_IP
         if not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", ip):
             raise ValueError("Enter a valid IP address or host name")
         s["airzoneIp"] = ip
@@ -672,7 +1107,7 @@ def clean_settings(p):
                 raise ValueError("Pause must be between 5 and 120 minutes")
         if "zones" in w:
             n["zones"] = {str(k): bool(v) for k, v in dict(w["zones"]).items() if re.fullmatch(r"\d+-\d+", str(k))}
-    return s
+    return drop_env_address(s)
 
 
 def make_backup():
@@ -684,53 +1119,162 @@ def make_backup():
 def restore_backup(b):
     if not isinstance(b, dict) or b.get("app") != "airzone-thermostat":
         raise ValueError("This file is not a backup from this app")
-    presets = [clean_preset(p) for p in b.get("presets", [])]
-    schedules = [clean_schedule(s, presets) for s in b.get("schedules", [])]
+    # Check everything before changing anything. Temperatures from an older
+    # version that are out of range are moved to the nearest one allowed.
+    presets = [clean_preset(p, clamp=True) for p in b.get("presets", [])]
+    schedules = [clean_schedule(s, presets, clamp=True) for s in b.get("schedules", [])]
+    wanted = dict(b.get("settings") or {})
     with _lock:
-        settings_saved = b.get("settings") or {}
-        save_json(PRESET_FILE, presets)
-        save_json(SCHEDULE_FILE, sorted(schedules, key=lambda x: x["time"]))
-        save_json(SETTINGS_FILE, {})
-        save_json(SETTINGS_FILE, clean_settings(settings_saved))
+        current = saved_settings()
+        if not str(wanted.get("airzoneIp") or "").strip():   # none in the backup: keep the current address
+            wanted.pop("airzoneIp", None)
+            wanted.pop("airzonePort", None)
+            base = {k: current[k] for k in ("airzoneIp", "airzonePort") if k in current}
+        else:
+            base = {}
+        settings = clean_settings(wanted, base)
+        save_presets(presets)
+        save_schedules(sorted(schedules, key=lambda x: x["time"]))
+        save_settings(settings)
+        for s in schedules:
+            schedule_changed(s["id"])
     log_activity(f"Backup restored: {len(presets)} presets, {len(schedules)} schedules", True)
     return {"presets": len(presets), "schedules": len(schedules)}
 
 
 # ------------------------------------------------------------ Background ---
 
+def runs():
+    """schedule id -> planned time (epoch) of the last run dealt with. Kept in a
+    file so that a run missed while the app was stopped is noticed."""
+    global _runs
+    if _runs is None:
+        _runs = {k: v for k, v in load_json(RUN_FILE, {}).items() if isinstance(v, (int, float))}
+    return _runs
+
+
+def schedule_changed(schedule_id):
+    """A new or edited schedule only counts from the current minute on."""
+    with _lock:
+        this_minute = datetime.now().replace(second=0, microsecond=0).timestamp()
+        runs()[schedule_id] = max(runs().get(schedule_id, 0), this_minute - 1)
+        save_json(RUN_FILE, runs())
+
+
+def run_done(schedule_id, planned):
+    with _lock:
+        runs()[schedule_id] = planned
+        save_json(RUN_FILE, runs())
+        for k in [k for k in _attempts if k[0] == schedule_id]:
+            del _attempts[k]
+
+
+def last_planned(s, now):
+    """The last time (epoch) this schedule should have run, today or yesterday.
+    A time skipped by the change to summer time counts as one hour later."""
+    at = datetime.strptime(s["time"], "%H:%M").time()
+    for day in (now.date(), now.date() - timedelta(days=1)):
+        planned = datetime.combine(day, at).timestamp()
+        if day.weekday() in s["days"] and planned <= now.timestamp():
+            return planned
+    return None
+
+
+def run_due_schedules(now=None):
+    """Run every schedule whose time has come. While the thermostat can't be
+    reached a run is kept for CATCH_UP_MINUTES; other failures are tried
+    SCHEDULE_ATTEMPTS times."""
+    now = now or datetime.now()
+    grace = max(1.0, CATCH_UP_MINUTES) * 60
+    with _lock:
+        items = load_schedules()
+        gone = set(runs()) - {s["id"] for s in items}
+        new = [s["id"] for s in items if s["id"] not in runs()]
+        for k in gone:
+            del runs()[k]
+        for k in new:
+            schedule_changed(k)
+        if gone:
+            save_json(RUN_FILE, runs())
+        due = [(last_planned(s, now), s) for s in items if s.get("enabled", True)]
+        due = sorted(((at, s) for at, s in due if at and at > runs()[s["id"]]), key=lambda x: x[0])
+    for at, s in due:
+        late = now.timestamp() - at
+        if late > grace:
+            run_done(s["id"], at)
+            log_activity(f"{describe(s)} - missed, now too late to run it", False)
+            continue
+        tries = _attempts.get((s["id"], at), 0)
+        try:
+            skipped = run_schedule(s)
+            run_done(s["id"], at)
+            log_activity(describe(s) + (f" ({late // 60:.0f} min late)" if late >= 120 else "") + skipped_note(skipped), True)
+        except GatewayDown as e:
+            if not tries:
+                until = datetime.fromtimestamp(at + grace).strftime("%H:%M")
+                log_activity(f"{describe(s)} - waiting for the thermostat, will keep trying until {until}: {e}", False)
+            _attempts[(s["id"], at)] = max(1, tries)
+            return   # the others would wait too, and must stay in order
+        except Exception as e:  # noqa: BLE001
+            _attempts[(s["id"], at)] = tries + 1
+            if tries + 1 >= SCHEDULE_ATTEMPTS:
+                run_done(s["id"], at)
+                log_activity(f"{describe(s)} - failed: {e}", False)
+
+
 def scheduler_loop():
-    """End expired boosts and pauses, record temperatures, and run each
-    enabled schedule once in its minute."""
-    done = {}  # schedule id -> "YYYY-MM-DD HH:MM" it last ran successfully
+    """End expired boosts and pauses, record temperatures and run schedules.
+    Nothing that goes wrong in one step may stop the others or the loop."""
     last_sample = 0
     while True:
-        check_expired(BOOST_FILE, "Boost", "ended")
-        check_expired(WINDOW_FILE, "Window pause", "ended", after_window)
+        steps = [lambda: check_expired(BOOST_FILE, "Boost", "ended"),
+                 lambda: check_expired(WINDOW_FILE, "Window pause", "ended", after_window)]
         if time.time() - last_sample >= SAMPLE_SECONDS:
             last_sample = time.time()
+            steps.append(monitor_tick)
+        steps.append(run_due_schedules)
+        for step in steps:
             try:
-                monitor_tick()
-            except Exception as e:  # noqa: BLE001  (thermostat unreachable: try again next time)
-                print(f"Temperature check failed: {e}")
-        now = datetime.now()
-        hm, day, stamp = now.strftime("%H:%M"), now.weekday(), now.strftime("%Y-%m-%d %H:%M")
-        with _lock:
-            items = load_schedules()
-        for s in items:
-            if not s.get("enabled", True) or s["time"] != hm or day not in s["days"]:
-                continue
-            if done.get(s["id"]) == stamp:
-                continue
-            try:
-                skipped = run_schedule(s)
-                done[s["id"]] = stamp
-                log_activity(describe(s) + skipped_note(skipped), True)
-            except Exception as e:  # noqa: BLE001  (retried on next check this minute)
-                log_activity(f"{describe(s)} - failed: {e}", False)
+                step()
+            except Exception as e:  # noqa: BLE001  (tried again next time)
+                print(f"Background check failed: {e!r}")
         time.sleep(LOOP_SECONDS)
 
 
 # ------------------------------------------------------------------- HTTP ---
+
+def is_local_name(host):
+    """An address of this kind can't belong to a website: an IP address, a name
+    without a dot, or a name reserved for home networks and Tailscale."""
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return "." not in host or host.endswith((".local", ".lan", ".home", ".home.arpa", ".internal", ".localdomain",
+                                                 ".fritz.box", ".ts.net"))
+
+
+def refuse_origin(headers):
+    """Any website open in a browser at home can send requests to this app. The
+    browser says which page a request comes from: only accept this app's own.
+    Returns why the request is refused, or None. Scripts send no Origin."""
+    origin = headers.get("Origin")
+    if origin is None or headers.get("Sec-Fetch-Site") == "same-origin":
+        return None
+    try:
+        page = urlsplit(origin)
+        name = (page.hostname or "").lower()
+    except ValueError:
+        name = ""
+    if name and name in ALLOWED_HOSTS:
+        return None
+    if not name or page.netloc.lower() not in ((headers.get("Host") or "").lower(),
+                                               (headers.get("X-Forwarded-Host") or "").lower()):
+        return "Request from another website refused"
+    if not is_local_name(name):
+        return f"To use this app at {name}, add that name to the ALLOWED_HOSTS setting (see README)"
+    return None
+
 
 class Handler(BaseHTTPRequestHandler):
     def _send(self, code, content, ctype="application/json", extra=None):
@@ -748,6 +1292,14 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, json.dumps(obj))
 
     def do_GET(self):
+        try:
+            self._get()
+        except (BrokenPipeError, ConnectionError):
+            pass   # the browser went away
+        except Exception as e:  # noqa: BLE001
+            self._json(500, {"error": str(e)})
+
+    def _get(self):
         if self.path in ("/", "/index.html"):
             self._send(200, PAGE, "text/html")
         elif self.path.startswith("/fonts/") and self.path[7:].removesuffix(".woff2") in FONTS:
@@ -793,8 +1345,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
+            refused = refuse_origin(self.headers)
+            if refused:
+                self.close_connection = True
+                return self._json(403, {"error": refused})
             length = int(self.headers.get("Content-Length", 0))
+            if not 0 <= length <= MAX_BODY:
+                self.close_connection = True
+                return self._json(413, {"error": "Request too large"})
             payload = json.loads(self.rfile.read(length) or b"{}")
+            if not isinstance(payload, dict):
+                raise ValueError("Invalid request")
             p = self.path
 
             if p == "/api/zone":
@@ -852,6 +1413,7 @@ class Handler(BaseHTTPRequestHandler):
                     items.append(s)
                     items.sort(key=lambda x: x["time"])
                     save_schedules(items)
+                    schedule_changed(s["id"])
                 return self._json(200, {"schedule": s})
             if p == "/api/schedules/delete":
                 with _lock:
@@ -870,10 +1432,10 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/api/settings":
                 with _lock:
                     s = clean_settings(payload)
-                    save_json(SETTINGS_FILE, s)
-                return self._json(200, {"settings": s})
+                    save_settings(s)
+                return self._json(200, {"settings": load_settings()})
             if p == "/api/settings/test":
-                s = clean_settings({k: payload[k] for k in ("airzoneIp", "airzonePort") if k in payload})
+                s = merge_settings(clean_settings({k: payload[k] for k in ("airzoneIp", "airzonePort") if k in payload}))
                 zones = fetch_zones(base_url(s["airzoneIp"], s["airzonePort"]))
                 return self._json(200, {"zones": len(zones)})
             if p == "/api/backup/restore":
@@ -882,8 +1444,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(404, {"error": "Not found"})
         except (ValueError, KeyError, TypeError) as e:
             self._json(400, {"error": str(e)})
-        except urllib.error.HTTPError as e:
-            self._json(502, {"error": f"Airzone replied {e.code}: {e.read().decode(errors='ignore')}"})
+        except (BrokenPipeError, ConnectionError):
+            pass   # the browser went away
         except Exception as e:  # noqa: BLE001
             self._json(502, {"error": str(e)})
 
@@ -960,6 +1522,7 @@ PAGE = r"""<!doctype html>
   h2 { font-size:15px; color:var(--muted); font-weight:500; margin:14px 2px 0; }
   #status { font-size:12px; color:var(--muted); padding:6px 11px; border-radius:999px;
             background:var(--surface); border:1px solid var(--line); white-space:nowrap; }
+  #status.err, #status.long { white-space:normal; border-radius:14px; }
   #status.err { color:var(--err); }
 
   nav { max-width:608px; margin:4px auto 0; display:flex; gap:4px; padding:4px; border-radius:16px;
@@ -1068,10 +1631,13 @@ PAGE = r"""<!doctype html>
                text-decoration-color:var(--muted); text-underline-offset:3px; }
   .formErr { color:var(--err); font-size:14px; margin-top:10px; min-height:1em; }
   .formOk { color:var(--ok); font-size:14px; margin-top:10px; min-height:1em; }
-  .rule { display:grid; grid-template-columns:1fr 84px 42px; gap:6px; align-items:end; margin-top:10px;
+  .rule { display:grid; grid-template-columns:1fr 1fr 44px; gap:6px; align-items:end; margin-top:10px;
           padding:10px; border-radius:14px; background:color-mix(in srgb, var(--raised) 45%, var(--surface)); }
   .rule select, .rule input { margin-top:0; }
-  .rule select[data-f="zone"] { grid-column:1 / -1; }
+  .rule select[data-f="zone"] { grid-column:1 / 3; }
+  .rule select[data-f="action"] { grid-column:1 / -1; }
+  .rule label { font-size:13px; color:var(--muted); } .rule label:last-child { grid-column:2 / -1; }
+  .rule label input { margin-top:4px; }
   .rule .x { height:44px; border:none; border-radius:12px; background:var(--raised); color:var(--err); font-size:18px; cursor:pointer; }
   ul.rules { margin:8px 0 0; padding-left:18px; color:var(--muted); font-size:14px; }
   ul.log { list-style:none; margin:0; padding:0; }
@@ -1214,7 +1780,7 @@ PAGE = r"""<!doctype html>
   <div class="card sched" id="presetForm" hidden>
     <div class="name" id="presetFormTitle">New preset</div>
     <div class="field"><label>Name</label><input type="text" id="pName" maxlength="40" placeholder="e.g. Movie night"></div>
-    <div class="field"><label>What it does (lines for "All zones" run first, so a single zone can override them)</label>
+    <div class="field"><label>What it does (lines for "All zones" run first, so a single zone can override them). The cooling temperature is used while the system is cooling; leave it empty to use the same one.</label>
       <div id="pRules"></div>
       <button class="btn" id="addRuleBtn" style="margin-top:10px">+ Add line</button>
     </div>
@@ -1245,8 +1811,12 @@ PAGE = r"""<!doctype html>
       </select></div>
     <div class="field" id="presetField"><label>Preset</label><select id="fPreset"></select></div>
     <div class="field" id="zoneField"><label>Zone</label><select id="fZone"></select></div>
-    <div class="field" id="tempField"><label id="tempLabel">Temperature</label>
-      <input type="number" id="fTemp" step="0.5" min="5" max="35" value="21"></div>
+    <div id="tempField">
+      <div class="field"><label for="fTemp" id="tempLabel">Temperature (°C)</label>
+        <input type="number" id="fTemp" step="0.5" min="15" max="30" value="21"></div>
+      <div class="field"><label for="fCool">When cooling (°C, leave empty to use the same)</label>
+        <input type="number" id="fCool" step="0.5" min="15" max="30"></div>
+    </div>
     <div class="formErr" id="formErr"></div>
     <div class="actions"><button class="btn primary" id="saveBtn">Save</button><button class="btn" id="cancelBtn">Cancel</button></div>
   </div>
@@ -1322,15 +1892,26 @@ const editing = {};       // zones the user is adjusting right now (don't overwr
 
 const $ = id => document.getElementById(id);
 const key = z => z.systemID + "-" + z.zoneID;
-const unit = z => z.units === 1 ? "°F" : "°C";
+const UNIT = "°C", STEP = 0.5;
+const cooling = z => z.mode === 2;
+const limits = z => [Math.max(15, z.minTemp || 15), Math.min(30, z.maxTemp || 30)];
+const clampTemp = (z, v) => { const [lo, hi] = limits(z); return Math.min(hi, Math.max(lo, v)); };
+const reading = z => z.roomTemp ? fmt(z.roomTemp) + UNIT : "temperature unknown";   // 0 means no reading
 const fmt = v => (Math.round(v * 10) / 10).toFixed(1);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const zoneName = z => z.name || ("Zone " + z.zoneID);
-const busy = () => Object.keys(editing).length || Object.keys(boostOpen).length;
+let saving = 0;           // changes sent to the server and not finished yet
+let changeCount = 0;      // tells whether something changed while a refresh was on its way
+let menuUntil = 0;        // the mode menu is open: a refresh would close it
+const changing = () => saving > 0 || Object.keys(editing).length > 0;
+const busy = () => changing() || Object.keys(boostOpen).length > 0 || Date.now() < menuUntil;
 
+let keepStatusUntil = 0;
 function setStatus(text, err) {
-  const s = $("status"); s.textContent = text; s.className = err ? "err" : "";
+  const s = $("status"); s.textContent = text; s.className = err ? "err" : text.length > 28 ? "long" : "";
+  keepStatusUntil = err || text.length > 28 ? Date.now() + 10000 : 0;   // leave time to read it
 }
+function setRoutineStatus(text, err) { if (Date.now() >= keepStatusUntil) { setStatus(text, err); keepStatusUntil = 0; } }
 
 async function api(path, body) {
   const r = await fetch(path, body === undefined ? {} :
@@ -1366,15 +1947,18 @@ function zoneOptions(selected) {
 
 /* ---------- zones ---------- */
 async function load() {
+  const before = changeCount;
   try {
     const j = await api("/api/zones");
+    // Something was changed meanwhile: this answer is out of date, and another refresh follows the change.
+    if (changing() || before !== changeCount || Date.now() < menuUntil) return;
     zones = j.zones; boosts = j.boosts || {}; windows = j.windows || {}; gatewayDown = !!j.gatewayError;
     renderZones();
     fillZoneSelect();
-    if (gatewayDown) setStatus("Thermostat unreachable", true);
-    else setStatus("Updated " + new Date().toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"}));
+    if (gatewayDown) setRoutineStatus("Thermostat unreachable", true);
+    else setRoutineStatus("Updated " + new Date().toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"}));
   } catch (e) {
-    setStatus("Offline", true);
+    setRoutineStatus("Offline", true);
     if (!zones.length) $("zones").innerHTML =
       '<div class="empty">Could not reach the thermostat.<br><small>' + esc(e.message) + '</small></div>';
   }
@@ -1409,7 +1993,7 @@ function renderZones() {
     else if (b) extra = '<div class="banner boost"><span>Boost ' + fmt(b.setpoint) + '° until ' + esc(b.until) + ' (' + b.minutesLeft + ' min left)</span>' +
                    '<button class="btn" data-a="cancelboost">Stop</button></div>';
     else if (open) extra = '<div class="boostpanel"><div class="row"><button class="step" data-bd="-1">−</button>' +
-          '<div class="btemp">' + fmt(open.setpoint) + '<small style="font-size:14px;color:var(--muted)">' + unit(z) + '</small></div>' +
+          '<div class="btemp">' + fmt(open.setpoint) + '<small style="font-size:14px;color:var(--muted)">' + UNIT + '</small></div>' +
           '<button class="step" data-bd="1">+</button></div>' +
           '<div class="durations"><button data-min="30">30 min</button><button data-min="60">1 h</button>' +
           '<button data-min="120">2 h</button><button data-min="180">3 h</button></div>' +
@@ -1419,43 +2003,46 @@ function renderZones() {
     card.innerHTML =
       '<div class="top"><div><div class="name">' + esc(zoneName(z)) + '</div>' +
       '<div class="state">' + stateText + '</div>' +
-      '<div class="now">' + (off ? "Last reading " : "Room ") + fmt(z.roomTemp) + unit(z) + hum + '</div></div>' +
+      '<div class="now">' + (off ? "Last reading " : "Room ") + reading(z) + hum + '</div></div>' +
       '<label class="switch"><input type="checkbox" class="power" ' + (z.on ? "checked" : "") + dis + '><span class="slider"></span></label></div>' +
       '<div class="set"><button data-d="-1" aria-label="Lower"' + dis + '>−</button>' +
-      '<div class="target">' + fmt(z.setpoint) + '<small>' + unit(z) + '</small></div>' +
+      '<div class="target">' + fmt(z.setpoint) + '<small>' + UNIT + '</small></div>' +
       '<button data-d="1" aria-label="Raise"' + dis + '>+</button></div>' + modeSelect + extra;
 
     card.querySelector(".power").onchange = e => send(z, {on: e.target.checked ? 1 : 0});
     card.querySelectorAll(".set button").forEach(btn => btn.onclick = () => {
-      const step = z.units === 1 ? 1 : 0.5;
-      const min = z.minTemp ?? 15, max = z.maxTemp ?? 30;
-      z.setpoint = Math.min(max, Math.max(min, z.setpoint + step * +btn.dataset.d));
-      card.querySelector(".target").innerHTML = fmt(z.setpoint) + "<small>" + unit(z) + "</small>";
-      editing[k] = true;
+      z.setpoint = clampTemp(z, z.setpoint + STEP * +btn.dataset.d);
+      card.querySelector(".target").innerHTML = fmt(z.setpoint) + "<small>" + UNIT + "</small>";
+      editing[k] = true; changeCount++;
       clearTimeout(pending[k]);
       pending[k] = setTimeout(() => { delete editing[k]; send(z, {setpoint: z.setpoint}); }, 800);
     });
     const sel = card.querySelector("select.mode");
-    if (sel) sel.onchange = e => send(z, {mode: +e.target.value});
+    if (sel) {
+      sel.onfocus = sel.onpointerdown = () => { menuUntil = Date.now() + 60000; };
+      sel.onblur = () => { menuUntil = 0; };
+      sel.onchange = e => { menuUntil = 0; send(z, {mode: +e.target.value}); };
+    }
 
     const on = (s, fn) => { const el = card.querySelector(s); if (el) el.onclick = fn; };
     on('[data-a="openboost"]', () => {
-      const max = z.maxTemp ?? 30;
-      boostOpen[k] = {setpoint: Math.round(Math.min(max, Math.max(z.setpoint, z.roomTemp) + 2) * 2) / 2};
+      // 2° further than now in the useful direction: warmer when heating, cooler when cooling.
+      const room = z.roomTemp || z.setpoint;
+      const goal = cooling(z) ? Math.min(z.setpoint, room) - 2 : Math.max(z.setpoint, room) + 2;
+      boostOpen[k] = {setpoint: clampTemp(z, Math.round(goal * 2) / 2)};
       renderZones();
     });
     on('[data-a="closeboost"]', () => { delete boostOpen[k]; renderZones(); });
-    on('[data-a="cancelboost"]', () => post("/api/boost/cancel", {key: k}, "Stopping boost…", "Boost stopped"));
-    on('[data-a="resume"]', () => post("/api/window/resume", {key: k}, "Resuming…", "Heating resumed"));
+    on('[data-a="cancelboost"]', () => change("/api/boost/cancel", {key: k}, "Stopping boost…", "Boost stopped"));
+    on('[data-a="resume"]', () => change("/api/window/resume", {key: k}, "Resuming…", (w && w.direction === "cool" ? "Cooling" : "Heating") + " resumed"));
     card.querySelectorAll("[data-bd]").forEach(btn => btn.onclick = () => {
-      const step = z.units === 1 ? 1 : 0.5, min = z.minTemp ?? 15, max = z.maxTemp ?? 30;
-      boostOpen[k].setpoint = Math.min(max, Math.max(min, boostOpen[k].setpoint + step * +btn.dataset.bd));
+      boostOpen[k].setpoint = clampTemp(z, boostOpen[k].setpoint + STEP * +btn.dataset.bd);
       renderZones();
     });
     card.querySelectorAll("[data-min]").forEach(btn => btn.onclick = () => {
       const sp = boostOpen[k].setpoint;
       delete boostOpen[k];
-      post("/api/boost", {key: k, setpoint: sp, minutes: +btn.dataset.min}, "Starting boost…", "Boost started");
+      change("/api/boost", {key: k, setpoint: sp, minutes: +btn.dataset.min}, "Starting boost…", "Boost started");
     });
     root.appendChild(card);
   });
@@ -1469,24 +2056,25 @@ function renderZones() {
   }
 }
 
-async function post(path, body, doing, done) {
+// Send a change. The server answers once the thermostat has confirmed it (a few
+// seconds), so the zones are only refreshed after the last change is finished.
+async function change(path, body, doing, done) {
+  saving++; changeCount++;
   setStatus(doing);
-  try { await api(path, body); setStatus(done); } catch (e) { setStatus("Error: " + e.message, true); }
-  load();
-}
-
-async function send(z, change) {
-  setStatus("Saving…");
   try {
-    await api("/api/zone", {systemID: z.systemID, zoneID: z.zoneID, ...change});
-    setStatus("Saved");
+    const j = await api(path, body);
+    setStatus(done + skippedText(j.skipped));
+    keepStatusUntil = Math.max(keepStatusUntil, Date.now() + 2500);
   } catch (e) { setStatus("Error: " + e.message, true); }
-  setTimeout(load, 1000);
+  saving--; changeCount++;
+  if (!changing()) load();
 }
+const send = (z, what) => change("/api/zone", {systemID: z.systemID, zoneID: z.zoneID, ...what}, "Saving…", "Saved");
 
 /* ---------- presets ---------- */
 function ruleText(r) {
-  const t = r.setpoint != null ? fmt(r.setpoint) + "°" : "";
+  const t = r.setpoint != null ? fmt(r.setpoint) + "°" +
+    (r.coolSetpoint != null ? " (cooling: " + fmt(r.coolSetpoint) + "°)" : "") : "";
   if (r.action === "off") return r.zoneName + ": turn off";
   if (r.action === "on") return r.zoneName + ": turn on" + (t ? " at " + t : "");
   return r.zoneName + ": set to " + t;
@@ -1499,12 +2087,7 @@ async function loadPresets() {
   } catch (e) { setStatus("Error: " + e.message, true); }
 }
 
-async function applyPreset(p) {
-  setStatus("Applying " + p.name + "…");
-  try { const j = await api("/api/presets/apply", {id: p.id}); setStatus(p.name + " applied" + skippedText(j.skipped)); }
-  catch (e) { setStatus("Error: " + e.message, true); }
-  setTimeout(load, 800);
-}
+const applyPreset = p => change("/api/presets/apply", {id: p.id}, "Applying " + p.name + "…", p.name + " applied");
 
 function renderPresetChips() {
   const root = $("presetChips");
@@ -1545,12 +2128,12 @@ function renderRules() {
   formRules.forEach((r, i) => {
     const row = document.createElement("div");
     row.className = "rule";
-    row.innerHTML = '<select data-f="zone">' + zoneOptions(r.zone) + '</select>' +
+    const temp = (field, label) => '<label>' + label + '<input data-f="' + field + '" type="number" step="0.5" min="15" max="30" placeholder="°C" value="' +
+      (r[field] ?? "") + '"></label>';
+    row.innerHTML = '<select data-f="zone">' + zoneOptions(r.zone) + '</select><button class="x" title="Remove" aria-label="Remove this line">×</button>' +
       '<select data-f="action">' + Object.entries(ACTIONS).map(([v, t]) =>
         '<option value="' + v + '"' + (v === r.action ? " selected" : "") + '>' + t + '</option>').join("") + '</select>' +
-      '<input data-f="setpoint" type="number" step="0.5" min="5" max="35" placeholder="°" value="' + (r.setpoint ?? "") + '"' +
-      (r.action === "off" ? " disabled" : "") + '>' +
-      '<button class="x" title="Remove">×</button>';
+      (r.action === "off" ? "" : temp("setpoint", "Heating") + temp("coolSetpoint", "Cooling"));
     row.querySelectorAll("[data-f]").forEach(el => el.onchange = () => {
       r[el.dataset.f] = el.value;
       if (el.dataset.f === "action") renderRules();
@@ -1564,7 +2147,7 @@ function openPresetForm(p) {
   editingPresetId = p ? p.id : null;
   $("presetFormTitle").textContent = p ? "Edit preset" : "New preset";
   $("pName").value = p ? p.name : "";
-  formRules = p ? p.rules.map(r => ({...r})) : [{zone:"all", action:"on", setpoint:21}];
+  formRules = p ? p.rules.map(r => ({...r})) : [{zone:"all", action:"on", setpoint:21, coolSetpoint:24}];
   $("presetErr").textContent = "";
   renderRules();
   $("presetForm").hidden = false; $("addPresetBtn").hidden = true;
@@ -1573,7 +2156,7 @@ function openPresetForm(p) {
 function closePresetForm() { $("presetForm").hidden = true; $("addPresetBtn").hidden = false; }
 $("addPresetBtn").onclick = () => openPresetForm(null);
 $("cancelPresetBtn").onclick = closePresetForm;
-$("addRuleBtn").onclick = () => { formRules.push({zone: zones[0] ? key(zones[0]) : "all", action:"setpoint", setpoint:20}); renderRules(); };
+$("addRuleBtn").onclick = () => { formRules.push({zone: zones[0] ? key(zones[0]) : "all", action:"setpoint", setpoint:20, coolSetpoint:25}); renderRules(); };
 $("savePresetBtn").onclick = async () => {
   const names = Object.fromEntries([["all","All zones"], ...zones.map(z => [key(z), zoneName(z)])]);
   const body = {id: editingPresetId, name: $("pName").value,
@@ -1632,10 +2215,8 @@ function renderSchedules() {
     };
     card.querySelector('[data-a="edit"]').onclick = () => openForm(s);
     card.querySelector('[data-a="run"]').onclick = async () => {
-      setStatus("Running…");
-      try { const j = await api("/api/schedules/run", {id: s.id}); setStatus("Done" + skippedText(j.skipped)); }
-      catch (err) { setStatus("Error: " + err.message, true); }
-      loadSchedules(); setTimeout(load, 1000);
+      await change("/api/schedules/run", {id: s.id}, "Running…", "Done");
+      loadSchedules();
     };
     card.querySelector('[data-a="del"]').onclick = async () => {
       if (!confirm("Delete this schedule?")) return;
@@ -1672,7 +2253,7 @@ function updateFormFields() {
   $("presetField").hidden = a !== "preset";
   $("zoneField").hidden = a === "preset";
   $("tempField").hidden = a === "off" || a === "preset";
-  $("tempLabel").textContent = a === "on" ? "Temperature (leave empty to keep current)" : "Temperature";
+  $("tempLabel").textContent = a === "on" ? "Temperature (°C, leave empty to keep current)" : "Temperature (°C)";
 }
 $("fAction").onchange = updateFormFields;
 
@@ -1686,6 +2267,7 @@ function openForm(s) {
   $("fZone").value = s && s.action !== "preset" ? s.zone : "all";
   if (s && s.presetId) $("fPreset").value = s.presetId;
   $("fTemp").value = s ? (s.setpoint ?? "") : "21";
+  $("fCool").value = s ? (s.coolSetpoint ?? "") : "24";
   $("formErr").textContent = "";
   renderDays(); updateFormFields();
   $("form").hidden = false; $("addBtn").hidden = true;
@@ -1702,7 +2284,7 @@ $("saveBtn").onclick = async () => {
     time: $("fTime").value, days: [...formDays].sort(),
     action: $("fAction").value, presetId: $("fPreset").value,
     zone: zoneSel.value, zoneName: zoneSel.options[zoneSel.selectedIndex]?.text || "All zones",
-    setpoint: $("fTemp").value,
+    setpoint: $("fTemp").value, coolSetpoint: $("fCool").value,
   };
   try { await api("/api/schedules", body); closeForm(); loadSchedules(); }
   catch (e) { $("formErr").textContent = e.message; }
@@ -1871,11 +2453,15 @@ markMode();
 /* ---------- start ---------- */
 load();
 loadPresets();
-setInterval(() => {
-  if (document.hidden) return;
-  if (!$("schedTab").hidden) loadSchedules();
-  else if (!$("settingsTab").hidden) loadSettings(false);
-  else if (!$("zonesTab").hidden && !busy()) load();
+let polling = false;   // the previous refresh may still be waiting for the thermostat
+setInterval(async () => {
+  if (document.hidden || polling) return;
+  polling = true;
+  try {
+    if (!$("schedTab").hidden) await loadSchedules();
+    else if (!$("settingsTab").hidden) await loadSettings(false);
+    else if (!$("zonesTab").hidden && !busy()) await load();
+  } finally { polling = false; }
 }, 15000);
 document.addEventListener("visibilitychange", () => { if (!document.hidden && !busy() && !$("zonesTab").hidden) load(); });
 </script>
@@ -3090,6 +3676,16 @@ FONTS = {
 
 
 def main():
+    # Written to a file or a service log on Windows, "°" and "→" would otherwise crash the app.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding=None if stream.isatty() else "utf-8", errors="replace")
+    with _lock:
+        saved = saved_settings()
+        cleaned = drop_env_address(dict(saved))
+        if cleaned != saved:
+            save_settings(cleaned)
+    add_default_cooling()
     try:
         print(f"Airzone device : {base_url()}")
     except RuntimeError:
