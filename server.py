@@ -28,16 +28,18 @@ import math
 import os
 import re
 import shutil
+import sqlite3
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
+from contextlib import closing
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 LISTEN_PORT = int(os.environ.get("PORT", "8080"))
 SCHEDULE_FILE = Path(os.environ.get("SCHEDULE_FILE", Path(__file__).resolve().with_name("schedules.json")))
@@ -48,6 +50,7 @@ WINDOW_FILE = DATA_DIR / "windows.json"
 SETTINGS_FILE = DATA_DIR / "settings.json"
 ZONE_FILE = DATA_DIR / "zones.json"   # every zone ever seen, so offline zones stay visible
 RUN_FILE = DATA_DIR / "runs.json"     # schedule id -> time of the last planned run dealt with
+HISTORY_FILE = DATA_DIR / "history.db"  # temperatures and heating demand (SQLite)
 
 LOOP_SECONDS = float(os.environ.get("LOOP_SECONDS", "20"))      # how often schedules/boosts are checked
 SAMPLE_SECONDS = float(os.environ.get("SAMPLE_SECONDS", "60"))  # how often temperatures are recorded
@@ -58,6 +61,9 @@ COMMAND_RETRIES = int(os.environ.get("COMMAND_RETRIES", "2"))    # how often an 
 CATCH_UP_MINUTES = float(os.environ.get("CATCH_UP_MINUTES", "120"))  # how late a missed schedule may still run
 ALLOWED_HOSTS = {h.strip().lower() for h in os.environ.get("ALLOWED_HOSTS", "").split(",") if h.strip()}
 MAX_BODY = 1024 * 1024     # largest request accepted from a browser
+HISTORY_DAYS = int(os.environ.get("HISTORY_DAYS", "400"))   # how long the history is kept
+HISTORY_STEP = 300         # one line per room every 5 minutes (about 25 MB a year for 6 rooms)
+APART_SECONDS = 300        # an extra outlet that differs from its room this long is shown separately again
 SCHEDULE_ATTEMPTS = 3      # tries for a schedule that fails while the thermostat is answering
 MIN_TEMP, MAX_TEMP = 15.0, 30.0   # °C the app accepts; a zone's own limits can be narrower
 WINDOW_COOLDOWN = 15 * 60  # after a pause ends, ignore that zone for 15 min while it warms up again
@@ -89,6 +95,9 @@ def default_settings():
         "zoneNames": {},
         "zoneOrder": [],
         "hiddenZones": [],
+        "zoneGroups": {},   # extra outlet -> main zone of its room
+        "notGrouped": {},   # suggestions the user refused: zone -> main zone
+        "splitZones": {},   # outlets that stopped following their room: zone -> main zone
         "window": {"enabled": False, "drop": 1.0, "minutes": 10, "pause": 20, "zones": {}},
     }
 
@@ -107,6 +116,13 @@ _one_system = {}               # gateway address -> until when to ask for system
 _retry_at = {}                 # zone key -> when to try again to end its boost or pause
 _attempts = {}                 # (schedule id, planned time) -> failed tries
 _runs = None                   # contents of RUN_FILE
+_hints = {}                    # zone without sensor -> which zones it seems to copy (see learn_groups)
+_group_values = {}             # zone key -> (on, setpoint, mode) at the last check
+_commanded = set()             # zones sent a command since then
+_apart = {}                    # grouped outlet -> since when it differs from its main zone
+_bucket = None                 # readings not written to the history yet (see record_history)
+_last_record = 0.0
+_last_prune = 0.0
 _damaged = set()               # damaged files already reported
 _known = None                  # zone key -> {"data": last zone data, "lastSeen": epoch}, in first-seen order
 _known_saved = 0.0
@@ -443,6 +459,7 @@ def send_commands(commands):
                 errors[key] = str(e)
                 break
             with _lock:
+                _commanded.add(key)
                 _expected.setdefault(key, {})[name] = (value, _writes)
             sent.append((key, name, value, _writes))
     return sent, errors
@@ -608,15 +625,42 @@ def list_zones(strict=True):
     names = settings.get("zoneNames", {})
     order = {k: i for i, k in enumerate(settings.get("zoneOrder", []))}
     hidden = set(settings.get("hiddenZones", []))
+    groups = active_groups(settings, {zone_key(z) for z in zones})
     for z in zones:
         z["airzoneName"] = z.get("name") or f"Zone {z['zoneID']}"
         z["hidden"] = zone_key(z) in hidden   # display only: the zone keeps working
         alias = names.get(zone_key(z))
         if alias:
             z["name"] = alias
+        z["demand"] = zone_demand(z)
+        z["partOf"], z["outlets"] = groups.get(zone_key(z)), 1
+    by_key = {zone_key(z): z for z in zones}
+    for key, main in groups.items():
+        by_key[key]["partOfName"] = by_key[main].get("name") or main
+        by_key[main]["outlets"] += 1
+        by_key[main]["demand"] = by_key[main]["demand"] or by_key[key]["demand"]
     # Zones not in the saved order (e.g. new ones) go last, in the order they were first seen.
     ordered = [z for _, z in sorted(enumerate(zones), key=lambda iz: (order.get(zone_key(iz[1]), len(order) + iz[0])))]
     return ordered if strict else (ordered, str(error) if error else None)
+
+
+def active_groups(settings, known):
+    """extra outlet -> main zone, for the zones that exist."""
+    return {k: m for k, m in settings.get("zoneGroups", {}).items() if k in known and m in known}
+
+
+def zone_demand(z):
+    """"heat" or "cool" while the zone is asking for it, "" if it isn't, None if
+    unknown. The gateway can also report a demand for a zone that is off."""
+    if z.get("offline") or ("air_demand" not in z and "floor_demand" not in z):
+        return None
+    if not z.get("on") or not (z.get("air_demand") or z.get("floor_demand")):
+        return ""
+    return "heat" if z.get("mode") in HEAT_MODES else "cool" if z.get("mode") in COOL_MODES else ""
+
+
+def outlet_message(z):
+    return f"{z['name']} is an outlet of {z['partOfName']}: choose {z['partOfName']} instead"
 
 
 def zone_key(z):
@@ -674,6 +718,10 @@ def update_zone(payload):
     with _op_lock:
         if known_zone(key) is None:
             list_zones()
+        if key in load_settings()["zoneGroups"]:
+            z = next((z for z in list_zones() if zone_key(z) == key), {})
+            if z.get("partOf"):
+                raise ValueError(outlet_message(z))
         z = known_zone(key)
         if z is None:
             raise ValueError("Zone not found")
@@ -703,7 +751,7 @@ def apply_rules(zones, rules):
     on those zones ends: the new action takes over. Hold _op_lock.
     Offline zones are skipped; returns their names. One zone that fails doesn't
     stop the others; the error is raised at the end."""
-    changes, names, skipped = {}, {}, []
+    changes, names, skipped, outlets = {}, {}, [], {}
     for rule in rules:
         targets = [z for z in zones if rule["zone"] in ("all", zone_key(z))]
         if not targets:
@@ -711,6 +759,10 @@ def apply_rules(zones, rules):
         for z in targets:
             key = zone_key(z)
             names[key] = z.get("name") or f"Zone {z['zoneID']}"
+            if z.get("partOf"):   # it copies its main zone, which gets the command
+                if rule["zone"] == key:
+                    outlets[key] = outlet_message(z)
+                continue
             if z.get("offline"):
                 if names[key] not in skipped:
                     skipped.append(names[key])
@@ -732,8 +784,8 @@ def apply_rules(zones, rules):
         if key not in errors:
             drop_state(BOOST_FILE, key)
             drop_state(WINDOW_FILE, key)
-    if errors:
-        raise CommandError("; ".join(f"{names[k]}: {e}" for k, e in errors.items()))
+    if errors or outlets:
+        raise CommandError("; ".join([f"{names[k]}: {e}" for k, e in errors.items()] + list(outlets.values())))
     return skipped
 
 
@@ -856,6 +908,8 @@ def start_boost(key, setpoint, minutes):
             raise ValueError("Zone not found")
         if z.get("offline"):
             raise ValueError(f"{z['name']} is offline")
+        if z.get("partOf"):
+            raise ValueError(outlet_message(z))
         boost = {"name": z["name"] or f"Zone {z['zoneID']}", "setpoint": clamp_setpoint(z, setpoint),
                  "until": time.time() + minutes * 60}
         previous = begin_state(BOOST_FILE, key, z, boost)
@@ -898,7 +952,7 @@ def zone_direction(z):
     """"heat" if the zone is on and heating, "cool" if on and cooling, else None.
     Auto, Fan, Dry and Stop are not watched, nor zones without a reading (the
     gateway reports 0° for those, which would look like a sudden drop)."""
-    if z.get("offline") or not z.get("on") or not z.get("roomTemp"):
+    if z.get("offline") or not z.get("on") or not z.get("roomTemp") or z.get("partOf"):
         return None
     if z.get("mode") in HEAT_MODES:
         return "heat"
@@ -918,6 +972,11 @@ def _monitor_tick():
     cfg = load_settings()["window"]
     zones = list_zones()
     now = time.time()
+    for step in (record_history, learn_groups):
+        try:
+            step(zones, now)
+        except Exception as e:  # noqa: BLE001  (must not stop the window detection)
+            print(f"{step.__name__} failed: {e!r}")
     paused = load_state(WINDOW_FILE)
     span = cfg["minutes"] * 60
     seen = set()
@@ -962,6 +1021,216 @@ def monitor_for_page():
         out[key] = {"drop": _drops.get(key), "direction": _directions.get(key),
                     "minutes": round((hist[-1][0] - hist[0][0]) / 60) if hist else 0}
     return out
+
+
+# ------------------------------------------------- Rooms with several outlets
+# The gateway lists every air outlet as a zone and doesn't say which ones belong
+# to the same room. The user decides (settings "zoneGroups"); the app suggests.
+# An extra outlet is never sent a command: it copies its main zone.
+
+def learn_groups(zones, now):
+    """Find out which zone each zone without a sensor copies: the only one that
+    never differs from it, and that it was once seen changing together with,
+    without having been sent a command itself. Also notice a grouped outlet that
+    stopped following its room."""
+    global _group_values
+    with _lock:
+        if _expected or (_writes and time.monotonic() - _last_write < 6):
+            return   # the values are still settling
+        values = {zone_key(z): (z.get("on"), z.get("setpoint"), z.get("mode")) for z in zones if not z["offline"]}
+        before, _group_values = _group_values, values
+        commanded = set(_commanded)
+        _commanded.clear()
+    rooms = [zone_key(z) for z in zones if zone_key(z) in values and z.get("roomTemp") and not z["partOf"]]
+    for z in zones:
+        key, main = zone_key(z), z["partOf"]
+        if key not in values:
+            continue
+        if main:
+            if main not in values:
+                continue
+            if values[key] == values[main]:
+                _apart.pop(key, None)
+            elif now - _apart.setdefault(key, now) >= APART_SECONDS:
+                split_zone(z)
+        elif z.get("roomTemp"):
+            _hints.pop(key, None)
+        else:
+            hint = _hints.setdefault(key, {"differs": {}, "together": set()})
+            for room in rooms:
+                if values[room] != values[key]:   # twice in a row: it may only be late
+                    hint["differs"][room] = hint["differs"].get(room, 0) + 1
+                elif hint["differs"].get(room, 0) < 2:
+                    hint["differs"][room] = 0
+                if (key not in commanded and key in before and before.get(room) == before[key] != values[key]
+                        and values[room] == values[key]):
+                    hint["together"].add(room)
+
+
+def split_zone(z):
+    key = zone_key(z)
+    with _lock:
+        s = dict(saved_settings())
+        s["zoneGroups"] = {k: m for k, m in s.get("zoneGroups", {}).items() if k != key}
+        s["splitZones"] = {**s.get("splitZones", {}), key: z["partOf"]}
+        save_settings(s)
+    _apart.pop(key, None)
+    _hints.pop(key, None)
+    log_activity(f"{z['name']} no longer does the same as {z['partOfName']}: shown separately again", False)
+
+
+def group_questions(zones):
+    """What to ask the user about: outlets that seem to belong to a room, and
+    outlets that stopped following theirs."""
+    s = load_settings()
+    by_key = {zone_key(z): z for z in zones}
+    found = [(k, m, "split") for k, m in s["splitZones"].items()]
+    for key, hint in list(_hints.items()):
+        rooms = [zone_key(z) for z in zones if z.get("roomTemp") and not z["partOf"]]
+        left = [r for r in rooms if hint["differs"].get(r, 0) < 2]
+        if (len(left) == 1 and left[0] in hint["together"] and key not in s["splitZones"]
+                and s["notGrouped"].get(key) != left[0]):
+            found.append((key, left[0], "suggest"))
+    return [{"key": k, "main": m, "kind": kind, "name": by_key[k]["name"], "mainName": by_key[m]["name"]}
+            for k, m, kind in found if k in by_key and m in by_key and not by_key[k]["partOf"]]
+
+
+def answer_group(payload):
+    """The user's answer to one of group_questions()."""
+    key, main = str(payload.get("key")), str(payload.get("main"))
+    with _op_lock, _lock:
+        s = load_settings()
+        if payload.get("group"):
+            save_settings(clean_settings({"zoneGroups": {**s["zoneGroups"], key: main}}))
+            drop_outlet_states()
+        else:
+            saved = dict(saved_settings())
+            if key in s["splitZones"]:
+                saved["splitZones"] = {k: m for k, m in s["splitZones"].items() if k != key}
+            else:
+                saved["notGrouped"] = {**s["notGrouped"], key: main}
+            save_settings(saved)
+    return {"ok": True}
+
+
+def drop_outlet_states():
+    """A boost or pause on an extra outlet means nothing any more."""
+    for key in load_settings()["zoneGroups"]:
+        drop_state(BOOST_FILE, key)
+        drop_state(WINDOW_FILE, key)
+
+
+# ---------------------------------------------------------------- History ---
+# One line per room every HISTORY_STEP seconds: average temperature, target
+# (empty when off), and for how many seconds the room asked for heat or cold.
+
+def history_db():
+    HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(HISTORY_FILE, timeout=5)
+    try:
+        db.execute("CREATE TABLE IF NOT EXISTS history (zone TEXT, t INTEGER, temp REAL, setpoint REAL, heat_s REAL, "
+                   "cool_s REAL, watched_s REAL, PRIMARY KEY (zone, t)) WITHOUT ROWID")
+    except sqlite3.Error:
+        db.close()
+        raise
+    return db
+
+
+def record_history(zones, now):
+    global _bucket, _last_record
+    start = int(now // HISTORY_STEP * HISTORY_STEP)
+    if _bucket and _bucket["start"] != start:
+        full, _bucket = _bucket, None
+        save_history(full, now)
+    if not _bucket:
+        _bucket = {"start": start, "zones": {}}
+    # Each reading stands for the time since the previous one, but not for an outage.
+    seconds = min(max(0.0, now - _last_record), 2 * SAMPLE_SECONDS) if _last_record else 0.0
+    _last_record = now
+    for z in zones:
+        if z["offline"] or z["partOf"]:
+            continue
+        r = _bucket["zones"].setdefault(zone_key(z), {"temps": [], "setpoint": None, "heat": 0.0, "cool": 0.0, "watched": 0.0})
+        if z.get("roomTemp"):
+            r["temps"].append(float(z["roomTemp"]))
+        r["setpoint"] = z.get("setpoint") if z.get("on") else None
+        r["watched"] += seconds
+        if z["demand"]:
+            r[z["demand"]] += seconds
+
+
+def save_history(bucket, now):
+    global _last_prune
+    rows = [(k, bucket["start"], round(sum(r["temps"]) / len(r["temps"]), 2) if r["temps"] else None, r["setpoint"],
+             r["heat"], r["cool"], r["watched"]) for k, r in bucket["zones"].items()]
+    try:
+        with closing(history_db()) as db, db:
+            # The app may have been restarted within the same 5 minutes: add to what is there.
+            db.executemany("INSERT INTO history VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (zone, t) DO UPDATE SET "
+                           "temp = coalesce(excluded.temp, temp), setpoint = excluded.setpoint, "
+                           "heat_s = heat_s + excluded.heat_s, cool_s = cool_s + excluded.cool_s, "
+                           "watched_s = watched_s + excluded.watched_s", rows)
+            if now - _last_prune > 86400:
+                db.execute("DELETE FROM history WHERE t < ?", (now - HISTORY_DAYS * 86400,))
+                _last_prune = now
+    except sqlite3.DatabaseError as e:
+        if type(e) is not sqlite3.DatabaseError:
+            raise   # disk full, file locked...: the file itself is fine
+        os.replace(HISTORY_FILE, HISTORY_FILE.with_suffix(".damaged"))
+        log_activity("The history was damaged: a new one was started (damaged copy kept as history.damaged)", False)
+
+
+HISTORY_RANGES = {"day": (1, 300, 7), "week": (7, 1800, 7), "month": (30, 7200, 30)}   # days, seconds per point, bars
+
+
+def history_for_page(zone, span):
+    """One room's curve and daily totals, and today's and the average demand of
+    every room."""
+    if not re.fullmatch(r"\d+-\d+", zone) or span not in HISTORY_RANGES:
+        raise ValueError("Invalid history request")
+    days, step, bars = HISTORY_RANGES[span]
+    now = datetime.now()
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    since = int(now.timestamp()) - days * 86400
+    first_day = (today - timedelta(days=bars - 1)).timestamp()
+    with closing(history_db()) as db:
+        # In SQLite, "setpoint" next to max(t) is the one of that last line.
+        points = [{"t": b, "temp": temp and round(temp, 2), "setpoint": setpoint, "heat": heat, "cool": cool}
+                  for b, temp, setpoint, heat, cool, _ in db.execute(
+                      "SELECT t / ? * ? AS b, avg(temp), setpoint, sum(heat_s), sum(cool_s), max(t) FROM history "
+                      "WHERE zone = ? AND t >= ? GROUP BY b ORDER BY b", (step, step, zone, since))]
+        daily = {}
+        for t, temp, heat, cool, watched in db.execute(
+                "SELECT t, temp, heat_s, cool_s, watched_s FROM history WHERE zone = ? AND t >= ?", (zone, first_day)):
+            d = daily.setdefault(datetime.fromtimestamp(t).strftime("%Y-%m-%d"), {"temps": [], "heat": 0, "cool": 0, "watched": 0})
+            d["heat"] += heat
+            d["cool"] += cool
+            d["watched"] += watched
+            if temp is not None:
+                d["temps"].append(temp)
+        rooms = {}
+        week = (today - timedelta(days=7)).timestamp()
+        for key, t, heat, cool, watched in db.execute(
+                "SELECT zone, t, heat_s, cool_s, watched_s FROM history WHERE t >= ?", (week,)):
+            day = rooms.setdefault(key, {}).setdefault(datetime.fromtimestamp(t).date(), [0, 0, 0])
+            for i, v in enumerate((heat, cool, watched)):
+                day[i] += v
+    table = []
+    for i in range(bars):
+        date = (today - timedelta(days=bars - 1 - i)).strftime("%Y-%m-%d")
+        d = daily.get(date)
+        table.append({"date": date, "recorded": bool(d), **({
+            "heat": d["heat"], "cool": d["cool"], "watched": d["watched"],
+            **({"min": min(d["temps"]), "avg": sum(d["temps"]) / len(d["temps"]), "max": max(d["temps"])} if d["temps"] else {}),
+        } if d else {})})
+    summary = {}
+    for key, by_day in rooms.items():
+        full = [d for date, d in by_day.items() if date != today.date() and d[2] >= 20 * 3600]   # days recorded (almost) entirely
+        now_day = by_day.get(today.date(), [0, 0, 0])
+        summary[key] = {"heat": now_day[0], "cool": now_day[1], "days": len(full),
+                        "avgHeat": sum(d[0] for d in full) / len(full) if full else None,
+                        "avgCool": sum(d[1] for d in full) / len(full) if full else None}
+    return {"from": since, "to": int(now.timestamp()), "step": step, "points": points, "days": table, "rooms": summary}
 
 
 # ---------------------------------------------------------------- Presets ---
@@ -1089,6 +1358,18 @@ def clean_settings(p, saved=None):
         s["zoneOrder"] = order
     if "hiddenZones" in p:
         s["hiddenZones"] = sorted({str(k) for k in list(p["hiddenZones"]) if re.fullmatch(r"\d+-\d+", str(k))})
+    if "zoneGroups" in p:
+        groups = {str(k): str(m) for k, m in dict(p["zoneGroups"]).items() if m}
+        for k, m in groups.items():
+            if k == m or not re.fullmatch(r"\d+-\d+", k) or not re.fullmatch(r"\d+-\d+", m):
+                raise ValueError("Invalid room")
+            if m in groups:
+                raise ValueError("A zone that is part of a room can't have outlets of its own: choose the room's main zone")
+        old = s.get("zoneGroups", {})
+        # Don't suggest again what the user has just separated.
+        s["notGrouped"] = {k: m for k, m in {**s.get("notGrouped", {}), **old}.items() if k not in groups}
+        s["splitZones"] = {k: m for k, m in s.get("splitZones", {}).items() if k not in groups}
+        s["zoneGroups"] = groups
     if "window" in p:
         w, n = dict(p["window"]), s["window"]
         if "enabled" in w:
@@ -1136,6 +1417,7 @@ def restore_backup(b):
         save_presets(presets)
         save_schedules(sorted(schedules, key=lambda x: x["time"]))
         save_settings(settings)
+        drop_outlet_states()
         for s in schedules:
             schedule_changed(s["id"])
     log_activity(f"Backup restored: {len(presets)} presets, {len(schedules)} schedules", True)
@@ -1313,7 +1595,7 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/api/zones":
             try:
                 zones, gateway_error = list_zones(strict=False)
-                self._json(200, {"zones": zones, "gatewayError": gateway_error,
+                self._json(200, {"zones": zones, "gatewayError": gateway_error, "questions": group_questions(zones),
                                  "boosts": state_for_page(BOOST_FILE), "windows": state_for_page(WINDOW_FILE)})
             except Exception as e:  # noqa: BLE001  (unreachable and no zone remembered yet)
                 self._json(502, {"error": str(e)})
@@ -1330,12 +1612,19 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 found, error = list_zones(strict=False)
                 zones = [{"key": zone_key(z), "airzoneName": z["airzoneName"], "name": z["name"], "hidden": z["hidden"],
-                          "offline": z["offline"], "lastSeen": z.get("lastSeen")} for z in found]
+                          "offline": z["offline"], "lastSeen": z.get("lastSeen"), "partOf": z["partOf"],
+                          "sensor": bool(z.get("roomTemp"))} for z in found]
             except Exception as e:  # noqa: BLE001
                 zones, error = [], str(e)
             self._json(200, {"settings": load_settings(), "zones": zones, "zonesError": error,
                              "monitor": monitor_for_page(), "windows": state_for_page(WINDOW_FILE),
                              "sampleSeconds": SAMPLE_SECONDS})
+        elif urlsplit(self.path).path == "/api/history":
+            query = parse_qs(urlsplit(self.path).query)
+            try:
+                self._json(200, history_for_page(query.get("zone", [""])[0], query.get("range", ["day"])[0]))
+            except ValueError as e:
+                self._json(400, {"error": str(e)})
         elif self.path == "/api/backup":
             name = f"airzone-backup-{datetime.now():%Y-%m-%d}.json"
             self._send(200, json.dumps(make_backup(), indent=2), "application/json",
@@ -1399,6 +1688,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("Only an offline zone can be forgotten")
                 forget_zone(key)
                 return self._json(200, {"ok": True})
+            if p == "/api/zones/group":                # answer to a question about a room with several outlets
+                return self._json(200, answer_group(payload))
             if p == "/api/window/resume":
                 key = str(payload.get("key"))
                 end_state(WINDOW_FILE, key, "Window pause", "resumed by hand")
@@ -1433,6 +1724,8 @@ class Handler(BaseHTTPRequestHandler):
                 with _lock:
                     s = clean_settings(payload)
                     save_settings(s)
+                    if "zoneGroups" in payload:
+                        drop_outlet_states()
                 return self._json(200, {"settings": load_settings()})
             if p == "/api/settings/test":
                 s = merge_settings(clean_settings({k: payload[k] for k in ("airzoneIp", "airzonePort") if k in payload}))
@@ -1494,6 +1787,7 @@ PAGE = r"""<!doctype html>
     --sheen-a:rgba(255,255,255,.16); --sheen-b:rgba(255,255,255,.05);
     --blob1:rgba(255,138,61,.55); --blob2:rgba(92,200,255,.45); --blob3:rgba(150,120,255,.40);
     --switch-on:rgba(52,199,89,.88);
+    --heat-fill:#EB7428; --cool-fill:#3BA3DB;   /* charts: large areas need darker steps than text on this background */
     --num:"Big Shoulders Display","Barlow Condensed","Arial Narrow",sans-serif;
     --ui:"Onest",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
   }
@@ -1506,6 +1800,7 @@ PAGE = r"""<!doctype html>
     --sheen-a:rgba(255,255,255,.55); --sheen-b:rgba(255,255,255,.15);
     --blob1:rgba(255,160,100,.55); --blob2:rgba(110,190,255,.55); --blob3:rgba(175,150,255,.45);
     --switch-on:rgba(48,190,85,.92);
+    --heat-fill:#DD5C17; --cool-fill:#1786C4;
   }
   html { background:var(--bg); }
 
@@ -1646,6 +1941,38 @@ PAGE = r"""<!doctype html>
   ul.log li span { color:var(--muted); font-size:12px; display:block; }
   ul.log li.fail { color:var(--err); }
   .note { color:var(--muted); font-size:12px; text-align:center; }
+  .hint.warn { color:var(--err); }
+
+  /* history */
+  .histbar { display:grid; grid-template-columns:auto 1fr; gap:10px; align-items:center; }
+  .histbar select { margin-top:0; }
+  #histBody { display:grid; gap:14px; transition:opacity .15s; } #histBody.loading { opacity:.5; }
+  .chart { position:relative; margin-top:10px; }
+  .chart svg { display:block; width:100%; touch-action:pan-y; border-radius:8px; }
+  .chart text { font-family:var(--ui); font-size:11px; fill:var(--muted); font-variant-numeric:tabular-nums; }
+  .chart text.val { fill:var(--text); font-weight:600; }
+  .chart .gridline { stroke:var(--line); stroke-width:1; }
+  .chart .room { fill:none; stroke:var(--text); stroke-width:2; stroke-linecap:round; stroke-linejoin:round; }
+  .chart .goal { fill:none; stroke:var(--muted); stroke-width:1.5; stroke-dasharray:6 4; }
+  .chart .hot { fill:var(--heat-fill); } .chart .cold { fill:var(--cool-fill); } .chart .dot { fill:var(--text); }
+  .chart .cross { stroke:var(--muted); stroke-width:1; }
+  .chart .range { fill:var(--muted); opacity:.3; } .legend i.range { width:10px; height:10px; border:none; border-radius:3px; background:var(--muted); opacity:.4; }
+  .chart .band { fill:var(--text); opacity:.07; }
+  .tip { position:absolute; top:0; pointer-events:none; padding:8px 11px; border-radius:12px; font-size:12px; white-space:nowrap;
+         background:var(--bg); border:1px solid var(--line); box-shadow:var(--glass-shadow); color:var(--muted); z-index:3; }
+  .tip b { color:var(--text); font-weight:600; }
+  .legend { display:flex; flex-wrap:wrap; gap:4px 14px; font-size:12px; color:var(--muted); margin-top:8px; }
+  .legend span { display:inline-flex; align-items:center; gap:6px; }
+  .legend i { width:14px; height:0; border-top:2px solid var(--text); } .legend i.goal { border-top:2px dashed var(--muted); }
+  .legend i.hot, .legend i.cold { width:10px; height:10px; border:none; border-radius:3px; background:var(--heat-fill); }
+  .legend i.cold { background:var(--cool-fill); }
+  table.data { width:100%; border-collapse:collapse; margin-top:10px; font-size:14px; font-variant-numeric:tabular-nums; }
+  table.data th { text-align:right; font-weight:500; color:var(--muted); font-size:12px; padding:4px 0 6px 8px; vertical-align:bottom; }
+  table.data td { text-align:right; padding:8px 0 8px 8px; border-top:1px solid var(--line); }
+  table.data th:first-child, table.data td:first-child { text-align:left; padding-left:0; }
+  details summary { cursor:pointer; color:var(--muted); font-size:13px; margin-top:12px; }
+  .partof { flex-basis:100%; display:flex; align-items:center; gap:10px; font-size:13px; color:var(--muted); }
+  .partof select { margin-top:0; flex:1; min-width:0; padding:8px 10px; font-size:14px; }
 
   /* settings */
   .grid2 { display:grid; grid-template-columns:1fr 110px; gap:8px; }
@@ -1773,6 +2100,31 @@ PAGE = r"""<!doctype html>
   <div class="list" id="zones"><div class="empty">Connecting to Airzone…</div></div>
 </main>
 
+<!-- ============ HISTORY (opened from a zone) ============ -->
+<main id="historyTab" hidden>
+  <div class="histbar"><button class="btn" id="histBack">‹ Zones</button><select id="histZone" aria-label="Room"></select></div>
+  <div class="seg" id="histRange" style="margin-top:0"><button data-r="day">Day</button><button data-r="week">Week</button><button data-r="month">Month</button></div>
+  <div id="histBody">
+    <div class="card sched">
+      <div class="name">Temperature</div>
+      <div class="legend" id="tempLegend"></div>
+      <div class="chart" id="tempChart"></div>
+    </div>
+    <div class="card sched">
+      <div class="name" id="barTitle"></div>
+      <div class="legend" id="barLegend"></div>
+      <div class="chart" id="barChart"></div>
+      <details><summary>Show as a table</summary><table class="data" id="dayTable"></table></details>
+    </div>
+    <div class="card sched">
+      <div class="name">All rooms</div>
+      <div class="hint">Time each room asked for heating or cooling. The average uses the full days recorded in the last 7 days.</div>
+      <table class="data" id="roomTable"></table>
+    </div>
+  </div>
+  <div class="note">This is how long the room asked for it, as reported by the thermostat, not how much energy was used.</div>
+</main>
+
 <!-- ============ PRESETS ============ -->
 <main id="presetsTab" hidden>
   <div class="list" id="presetList"></div>
@@ -1851,7 +2203,7 @@ PAGE = r"""<!doctype html>
 
   <div class="card sched">
     <div class="name">Zones</div>
-    <div class="hint">Set the order zones appear in with the arrows, turn off Show to hide a zone from the Zones screen, and rename zones if you like. Names are shown in this app only; leave one empty to use the name from Airzone.</div>
+    <div class="hint">Set the order zones appear in with the arrows, turn off Show to hide a zone from the Zones screen, and rename zones if you like. If a room has several air outlets, choose its main zone under "Part of" for each extra one: they are then shown and controlled as one room. Names are shown in this app only; leave one empty to use the name from Airzone.</div>
     <div id="nameFields"></div>
     <div class="formErr" id="nErr"></div>
     <div class="actions"><button class="btn primary" id="nSave">Save</button></div>
@@ -1881,6 +2233,7 @@ PAGE = r"""<!doctype html>
 const MODES = {1:"Stop",2:"Cooling",3:"Heating",4:"Fan",5:"Dry",7:"Auto"};
 const DAYS = ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"];
 const ACTIONS = {on:"Turn on", off:"Turn off", setpoint:"Set temperature"};
+let questions = [];
 let zones = [], boosts = {}, windows = {}, presets = [], schedules = [], settings = null, gatewayDown = false;
 const skippedText = s => s && s.length ? " (skipped, offline: " + s.join(", ") + ")" : "";
 let editingId = null, editingPresetId = null;
@@ -1896,6 +2249,7 @@ const UNIT = "°C", STEP = 0.5;
 const cooling = z => z.mode === 2;
 const limits = z => [Math.max(15, z.minTemp || 15), Math.min(30, z.maxTemp || 30)];
 const clampTemp = (z, v) => { const [lo, hi] = limits(z); return Math.min(hi, Math.max(lo, v)); };
+const isRoom = z => !z.partOf;   // not an extra outlet of another zone's room
 const reading = z => z.roomTemp ? fmt(z.roomTemp) + UNIT : "temperature unknown";   // 0 means no reading
 const fmt = v => (Math.round(v * 10) / 10).toFixed(1);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -1922,12 +2276,12 @@ async function api(path, body) {
 }
 
 /* ---------- tabs ---------- */
-const TABS = {zones:["zonesTab","tabZones"], presets:["presetsTab","tabPresets"],
+const TABS = {history:["historyTab"], zones:["zonesTab","tabZones"], presets:["presetsTab","tabPresets"],
               schedule:["schedTab","tabSched"], settings:["settingsTab","tabSettings"]};
 function showTab(name) {
   for (const [n, [main, btn]] of Object.entries(TABS)) {
     $(main).hidden = n !== name;
-    $(btn).classList.toggle("active", n === name);
+    if (btn) $(btn).classList.toggle("active", n === name || (n === "zones" && name === "history"));
   }
   if (name === "zones") load();
   if (name === "schedule") loadSchedules();
@@ -1941,8 +2295,14 @@ $("tabSettings").onclick = () => showTab("settings");
 
 function zoneOptions(selected) {
   return '<option value="all"' + (selected === "all" ? " selected" : "") + '>All zones</option>' +
-    zones.filter(z => !z.hidden || key(z) === selected)   // hidden zones stay listed only where already used
-      .map(z => '<option value="' + key(z) + '"' + (key(z) === selected ? " selected" : "") + '>' + esc(zoneName(z)) + '</option>').join("");
+    zones.filter(z => (!z.hidden && isRoom(z)) || key(z) === selected)   // hidden zones and outlets stay listed only where already used
+      .map(z => '<option value="' + key(z) + '"' + (key(z) === selected ? " selected" : "") + '>' + esc(zoneName(z)) + (z.partOf ? " (outlet of " + esc(z.partOfName) + ")" : "") + '</option>').join("");
+}
+// A preset or schedule made before its zone became an outlet of a room.
+function outletWarning(rules) {
+  const z = zones.find(z => z.partOf && rules.some(r => r.zone === key(z)));
+  return z ? '<div class="hint warn">' + esc(zoneName(z) + " is now an outlet of " + z.partOfName + " and can't be controlled alone. Edit this to choose " +
+    z.partOfName + ".") + '</div>' : "";
 }
 
 /* ---------- zones ---------- */
@@ -1952,7 +2312,7 @@ async function load() {
     const j = await api("/api/zones");
     // Something was changed meanwhile: this answer is out of date, and another refresh follows the change.
     if (changing() || before !== changeCount || Date.now() < menuUntil) return;
-    zones = j.zones; boosts = j.boosts || {}; windows = j.windows || {}; gatewayDown = !!j.gatewayError;
+    zones = j.zones; boosts = j.boosts || {}; windows = j.windows || {}; questions = j.questions || []; gatewayDown = !!j.gatewayError;
     renderZones();
     fillZoneSelect();
     if (gatewayDown) setRoutineStatus("Thermostat unreachable", true);
@@ -1964,25 +2324,50 @@ async function load() {
   }
 }
 
+// What an "on" zone is really doing: [text, card class].
+function activity(z) {
+  if ((z.mode !== 2 && z.mode !== 3) || z.demand == null) return [MODES[z.mode] || "On", z.mode === 3 ? "heat" : z.mode === 2 ? "cool" : ""];
+  if (z.demand) return z.demand === "cool" ? ["Cooling", "cool"] : ["Heating", "heat"];
+  if (!z.roomTemp) return ["On, not asking for " + (cooling(z) ? "cooling" : "heat"), "idle"];
+  const missing = cooling(z) ? z.roomTemp - z.setpoint : z.setpoint - z.roomTemp;
+  return [missing <= 0.5 ? "At temperature" : cooling(z) ? "Waiting to cool" : "Waiting to heat", "idle"];
+}
+
+function questionCard(q) {
+  const card = document.createElement("div");
+  card.className = "card sched";
+  const split = q.kind === "split";
+  card.innerHTML = '<div>' + esc(split ? q.name + " no longer does the same as " + q.mainName + ", so it is shown separately again."
+      : q.name + " seems to be an extra air outlet of " + q.mainName + ". Show them as one room?") + '</div>' +
+    '<div class="actions"><button class="btn primary">' + (split ? "OK" : "Yes, one room") + '</button><button class="btn">' + (split ? "Group again" : "No") + '</button></div>';
+  const answer = group => () => change("/api/zones/group", {key: q.key, main: q.main, group}, "Saving…", "Saved");
+  const [first, second] = card.querySelectorAll("button");
+  first.onclick = answer(!split); second.onclick = answer(split);
+  return card;
+}
+
 function renderZones() {
   const root = $("zones");
   if (!zones.length) { root.innerHTML = '<div class="empty">No zones found.</div>'; return; }
   root.innerHTML = "";
-  const visible = zones.filter(z => !z.hidden), hiddenCount = zones.length - visible.length;
+  const rooms = zones.filter(isRoom), visible = rooms.filter(z => !z.hidden), hiddenCount = rooms.length - visible.length;
   if (!visible.length) root.innerHTML = '<div class="empty">All zones are hidden. Show them again in Settings → Zones.</div>';
+  questions.forEach(q => root.appendChild(questionCard(q)));
   visible.forEach(z => {
     const k = key(z), b = boosts[k], w = windows[k], open = boostOpen[k], off = !!z.offline;
     const dis = off ? " disabled" : "";
-    const cls = off ? "offline" : w ? "paused" : b ? "boosted" : !z.on ? "off" : z.mode === 3 ? "heat" : z.mode === 2 ? "cool" : "";
+    const cls = off ? "offline" : w ? "paused" : b ? "boosted" : !z.on ? "off" : activity(z)[1];
     const card = document.createElement("div");
     card.className = "card " + cls;
     const hum = (z.humidity != null && z.humidity > 0) ? ", " + z.humidity + "% humidity" : "";
+    const outlets = z.outlets > 1 ? ", " + z.outlets + " air outlets" : "";
     const stateText = off ? "Offline, last seen " + esc(z.lastSeen || "unknown")
-      : w ? "Paused, window open?" : b ? "Boost" : !z.on ? "Off" : (MODES[z.mode] || "On");
+      : w ? "Paused, window open?" : b ? "Boost" : !z.on ? "Off" : activity(z)[0];
     const modeSelect = Array.isArray(z.modes) && z.modes.length
-      ? '<select class="mode"' + dis + '>' + z.modes.map(m =>
+      ? '<select class="mode" aria-label="Mode"' + dis + '>' + z.modes.map(m =>
           '<option value="' + m + '"' + (m === z.mode ? " selected" : "") + '>' + (MODES[m] || "Mode " + m) + '</option>').join("") + '</select>'
       : (z.mode ? '<div class="now">Mode: ' + (MODES[z.mode] || z.mode) + '</div>' : "");
+    const histButton = z.roomTemp || off ? '<button class="btn" data-a="history">History</button>' : "";
     let extra;
     if (off) extra = '<div class="hint">' + (gatewayDown
       ? "Can't reach the thermostat right now. Showing the last readings."
@@ -1999,11 +2384,12 @@ function renderZones() {
           '<button data-min="120">2 h</button><button data-min="180">3 h</button></div>' +
           '<div class="hint center">Pick a duration to start. Afterwards the zone goes back to how it is now.</div>' +
           '<div class="actions" style="justify-content:center"><button class="btn" data-a="closeboost">Cancel</button></div></div>';
-    else extra = '<div class="actions"><button class="btn boostbtn" data-a="openboost">Boost</button></div>';
+    else extra = '<div class="actions"><button class="btn boostbtn" data-a="openboost">Boost</button>' + histButton + '</div>';
+    if (off || w || b) extra += '<div class="actions">' + histButton + '</div>';
     card.innerHTML =
       '<div class="top"><div><div class="name">' + esc(zoneName(z)) + '</div>' +
       '<div class="state">' + stateText + '</div>' +
-      '<div class="now">' + (off ? "Last reading " : "Room ") + reading(z) + hum + '</div></div>' +
+      '<div class="now">' + (off ? "Last reading " : "Room ") + reading(z) + hum + outlets + '</div></div>' +
       '<label class="switch"><input type="checkbox" class="power" ' + (z.on ? "checked" : "") + dis + '><span class="slider"></span></label></div>' +
       '<div class="set"><button data-d="-1" aria-label="Lower"' + dis + '>−</button>' +
       '<div class="target">' + fmt(z.setpoint) + '<small>' + UNIT + '</small></div>' +
@@ -2032,6 +2418,7 @@ function renderZones() {
       boostOpen[k] = {setpoint: clampTemp(z, Math.round(goal * 2) / 2)};
       renderZones();
     });
+    on('[data-a="history"]', () => openHistory(k));
     on('[data-a="closeboost"]', () => { delete boostOpen[k]; renderZones(); });
     on('[data-a="cancelboost"]', () => change("/api/boost/cancel", {key: k}, "Stopping boost…", "Boost stopped"));
     on('[data-a="resume"]', () => change("/api/window/resume", {key: k}, "Resuming…", (w && w.direction === "cool" ? "Cooling" : "Heating") + " resumed"));
@@ -2108,7 +2495,7 @@ function renderPresetList() {
     const card = document.createElement("div");
     card.className = "card sched";
     card.innerHTML = '<div class="name">' + esc(p.name) + '</div>' +
-      '<ul class="rules">' + p.rules.map(r => '<li>' + esc(ruleText(r)) + '</li>').join("") + '</ul>' +
+      '<ul class="rules">' + p.rules.map(r => '<li>' + esc(ruleText(r)) + '</li>').join("") + '</ul>' + outletWarning(p.rules) +
       '<div class="actions"><button class="btn primary" data-a="apply">Apply</button>' +
       '<button class="btn" data-a="edit">Edit</button><button class="btn danger" data-a="del">Delete</button></div>';
     card.querySelector('[data-a="apply"]').onclick = () => applyPreset(p);
@@ -2204,7 +2591,7 @@ function renderSchedules() {
     card.innerHTML =
       '<div class="top"><div><div class="stime">' + esc(s.time) + '</div>' +
       '<div class="now">' + esc(daysText(s.days)) + '</div>' +
-      '<div class="sdesc">' + esc(schedText(s)) + '</div></div>' +
+      '<div class="sdesc">' + esc(schedText(s)) + '</div>' + outletWarning([s]) + '</div>' +
       '<label class="switch"><input type="checkbox" ' + (s.enabled ? "checked" : "") + '><span class="slider"></span></label></div>' +
       '<div class="actions"><button class="btn" data-a="edit">Edit</button>' +
       '<button class="btn" data-a="run">Run now</button>' +
@@ -2318,7 +2705,7 @@ function renderWatchZones(monitor, paused, fillForms) {
   root.querySelectorAll("input[data-k]").forEach(i => keep[i.dataset.k] = i.checked);
   if (!settingsZones.length) { root.innerHTML = '<div class="hint">Zones appear here once the thermostat is reachable.</div>'; return; }
   const threshold = settings.window.drop;
-  root.innerHTML = settingsZones.map(z => {
+  root.innerHTML = settingsZones.filter(isRoom).map(z => {
     const m = monitor[z.key];
     let live = "Not heating or cooling right now";
     let hot = false;
@@ -2347,6 +2734,13 @@ $("wSave").onclick = async () => {
     msg("wErr", "Saved", true); loadSettings(false);
   } catch (e) { msg("wErr", e.message); }
 };
+function partOfMenu(z) {
+  const isMain = settingsZones.some(o => o.partOf === z.key);
+  if (isMain) return '<div class="partof">Main zone of its room</div>';
+  return '<div class="partof"><label for="part-' + esc(z.key) + '">Part of</label><select class="part" id="part-' + esc(z.key) + '">' +
+    '<option value="">Separate room</option>' + settingsZones.filter(o => o.key !== z.key && isRoom(o)).map(o =>
+      '<option value="' + esc(o.key) + '"' + (o.key === z.partOf ? " selected" : "") + '>' + esc(o.name) + '</option>').join("") + '</select></div>';
+}
 function renderZoneEditor() {
   const root = $("nameFields");
   if (!settingsZones.length) { root.innerHTML = '<div class="hint">Zones appear here once the thermostat is reachable.</div>'; return; }
@@ -2357,7 +2751,7 @@ function renderZoneEditor() {
     (z.hidden ? "" : " checked") + '><span class="slider"></span></label></span></div>' +
     '<input type="text" class="zname" maxlength="40" placeholder="' + esc(z.airzoneName) + '" value="' + esc(settings.zoneNames[z.key] || "") + '"></div>' +
     '<div class="move"><button data-mv="-1" aria-label="Move ' + esc(z.name) + ' up">↑</button>' +
-    '<button data-mv="1" aria-label="Move ' + esc(z.name) + ' down">↓</button></div>' +
+    '<button data-mv="1" aria-label="Move ' + esc(z.name) + ' down">↓</button></div>' + partOfMenu(z) +
     (z.offline ? '<div class="offline-line"><span>Offline, last seen ' + esc(z.lastSeen || "unknown") + '</span>' +
       '<button class="btn" data-forget="' + esc(z.key) + '">Forget this zone</button></div>' : "") +
     '</div>').join("");
@@ -2375,6 +2769,7 @@ function renderZoneEditor() {
     btn.focus();
     msg("nErr", "Tap Save to keep this order", true);
   });
+  root.querySelectorAll("select.part").forEach(sel => sel.onchange = () => msg("nErr", "Tap Save to apply", true));
   root.querySelectorAll("input.show").forEach(cb => cb.onchange = () => {
     cb.closest(".zone-edit").classList.toggle("is-hidden", !cb.checked);
     msg("nErr", "Tap Save to apply", true);
@@ -2389,14 +2784,16 @@ function markMoveButtons() {
   });
 }
 $("nSave").onclick = async () => {
-  const names = {}, order = [], hidden = [];
+  const names = {}, order = [], hidden = [], groups = {};
   $("nameFields").querySelectorAll(".zone-edit").forEach(r => {
     order.push(r.dataset.k);
     names[r.dataset.k] = r.querySelector("input.zname").value;
     if (!r.querySelector("input.show").checked) hidden.push(r.dataset.k);
+    const part = r.querySelector("select.part");
+    if (part && part.value) groups[r.dataset.k] = part.value;
   });
   try {
-    await api("/api/settings", {zoneNames: names, zoneOrder: order, hiddenZones: hidden});
+    await api("/api/settings", {zoneNames: names, zoneOrder: order, hiddenZones: hidden, zoneGroups: groups});
     await loadSettings(true); msg("nErr", "Saved", true); load();
   }
   catch (e) { msg("nErr", e.message); }
@@ -2438,6 +2835,230 @@ $("bFile").onchange = async e => {
   } catch (err) { msg("bErr", err.message); }
 };
 
+/* ---------- history ---------- */
+let histZone = null, histRange = "day", histData = null, histRequest = 0;
+const dur = s => { const m = Math.round(s / 60); return m < 60 ? m + " min" : Math.floor(m / 60) + " h" + (m % 60 ? " " + String(m % 60).padStart(2, "0") : ""); };
+const clock = t => new Date(t * 1000).toLocaleTimeString([], {hour:"2-digit", minute:"2-digit"});
+const LANG = "en-GB";
+const dayName = (d, o) => d.toLocaleDateString(LANG, o);
+const parseDay = s => { const [y, m, d] = s.split("-").map(Number); return new Date(y, m - 1, d); };
+
+function openHistory(k) {
+  histZone = k; histData = null;
+  $("histZone").innerHTML = zones.filter(z => isRoom(z) && (z.roomTemp || z.offline || key(z) === k)).map(z =>
+    '<option value="' + key(z) + '"' + (key(z) === k ? " selected" : "") + '>' + esc(zoneName(z)) + '</option>').join("");
+  showTab("history");
+  scrollTo(0, 0);
+  loadHistory();
+}
+$("histBack").onclick = () => showTab("zones");
+$("histZone").onchange = e => { histZone = e.target.value; loadHistory(); };
+$("histRange").querySelectorAll("button").forEach(b => b.onclick = () => { histRange = b.dataset.r; loadHistory(); });
+
+async function loadHistory() {
+  const n = ++histRequest;
+  $("histRange").querySelectorAll("button").forEach(b => b.classList.toggle("on", b.dataset.r === histRange));
+  $("histBody").classList.add("loading");
+  try {
+    const j = await api("/api/history?zone=" + encodeURIComponent(histZone) + "&range=" + histRange);
+    if (n !== histRequest) return;   // another room or period was chosen meanwhile
+    histData = j;
+    renderHistory();
+  } catch (e) { setStatus("Error: " + e.message, true); }
+  if (n === histRequest) $("histBody").classList.remove("loading");
+}
+
+// Round steps for an axis with about n lines.
+function ticks(lo, hi, n, steps) {
+  const step = steps.find(s => (hi - lo) / s <= n) || steps[steps.length - 1], out = [];
+  for (let v = Math.ceil(lo / step - 1e-9) * step; v <= hi + 1e-9; v += step) out.push(v);
+  return out;
+}
+
+// Crosshair and tooltip, for a finger, a mouse or the arrow keys. lines(i) gives [value, label] pairs.
+function addTip(box, count, xOf, title, lines, mark) {
+  const svg = box.querySelector("svg"), tip = document.createElement("div");
+  tip.className = "tip"; tip.hidden = true; box.appendChild(tip);
+  let cur = -1;
+  const show = i => {
+    cur = Math.max(0, Math.min(count - 1, i));
+    tip.textContent = "";
+    const head = document.createElement("div"); head.textContent = title(cur); tip.appendChild(head);
+    for (const [value, label] of lines(cur)) {
+      const row = document.createElement("div"), b = document.createElement("b");
+      b.textContent = value; row.append(b, " " + label); tip.appendChild(row);
+    }
+    tip.hidden = false;
+    const x = xOf(cur), w = tip.offsetWidth;
+    tip.style.left = Math.max(0, Math.min(box.clientWidth - w, x > box.clientWidth / 2 ? x - w - 12 : x + 12)) + "px";
+    mark(cur);
+  };
+  const hide = () => { tip.hidden = true; cur = -1; mark(-1); };
+  const nearest = e => {
+    const x = e.clientX - svg.getBoundingClientRect().left;
+    let best = 0;
+    for (let i = 1; i < count; i++) if (Math.abs(xOf(i) - x) < Math.abs(xOf(best) - x)) best = i;
+    show(best);
+  };
+  svg.onpointermove = svg.onpointerdown = nearest;
+  svg.onpointerleave = e => { if (e.pointerType === "mouse") hide(); };
+  svg.onblur = hide;
+  svg.onfocus = () => { if (cur < 0 && svg.matches(":focus-visible")) show(count - 1); };
+  svg.onkeydown = e => {
+    if (e.key === "ArrowLeft" || e.key === "ArrowRight") { e.preventDefault(); show(cur < 0 ? count - 1 : cur + (e.key === "ArrowLeft" ? -1 : 1)); }
+    if (e.key === "Escape") hide();
+  };
+}
+
+function renderHistory() {
+  if (!histData || $("historyTab").hidden) return;
+  const pts = histData.points, days = histData.days;
+  const heat = pts.some(p => p.heat) || days.some(d => d.heat), cool = pts.some(p => p.cool) || days.some(d => d.cool);
+  const month = histRange === "month";
+  const keys = (heat || !cool ? '<span><i class="hot"></i>Asking for heat</span>' : "") + (cool ? '<span><i class="cold"></i>Asking for cooling</span>' : "");
+  $("tempLegend").innerHTML = month ? '<span><i></i>Daily average</span><span><i class="range"></i>Lowest to highest</span>' : '<span><i></i>Room</span><span><i class="goal"></i>Target</span>' + keys;
+  $("barLegend").innerHTML = heat && cool ? keys : "";
+  $("barTitle").textContent = "Time asking for " + (heat && cool ? "heat or cooling" : cool ? "cooling" : "heat") + ", per day";
+  if (month) drawMonth(days); else drawTemperature(pts);
+  drawDays(days); fillTables(days, cool);
+}
+
+function drawTemperature(pts) {
+  const box = $("tempChart"), W = box.clientWidth, L = 30, R = 40, T = 12, PLOT = 170, STRIP = 16, H = T + PLOT + 12 + STRIP + 22;
+  const values = pts.flatMap(p => [p.temp, p.setpoint]).filter(v => v != null);
+  if (!values.length) {
+    box.innerHTML = '<div class="empty">Nothing recorded yet for this period. The first point appears after about 5 minutes.</div>';
+    return;
+  }
+  const lo = Math.floor(Math.min(...values) - 0.5), hi = Math.ceil(Math.max(...values) + 0.5), {from, to, step} = histData;
+  const x = t => L + (Math.min(Math.max(t, from), to) - from) / (to - from) * (W - L - R), y = v => T + (hi - v) / (hi - lo) * PLOT;
+  const mid = p => p.t + step / 2, base = T + PLOT + 12 + STRIP;
+  let s = "";
+  for (const v of ticks(lo, hi, 5, [1, 2, 5, 10]))
+    s += '<line class="gridline" x1="' + L + '" x2="' + (W - R) + '" y1="' + y(v) + '" y2="' + y(v) + '"/><text x="' + (L - 6) + '" y="' + (y(v) + 4) + '" text-anchor="end">' + v + '°</text>';
+  // Time axis: every 6 hours or every day, at round local times.
+  const d = new Date(from * 1000);
+  d.setHours(histRange === "day" ? Math.ceil((d.getHours() + 1) / 6) * 6 : 24, 0, 0, 0);
+  while (d / 1000 <= to) {
+    const px = x(d / 1000), label = histRange === "day" ? clock(d / 1000) : dayName(d, {weekday:"short"});
+    if (px < W - 14) s += '<text x="' + px + '" y="' + (H - 4) + '" text-anchor="middle">' + label + '</text>';
+    if (histRange === "day") d.setHours(d.getHours() + 6); else d.setDate(d.getDate() + 1);
+  }
+  s += '<line class="gridline" x1="' + L + '" x2="' + (W - R) + '" y1="' + base + '" y2="' + base + '"/>';
+  const bw = Math.max(1, (W - L - R) * step / (to - from) - (histRange === "day" ? 0 : 0.5));
+  for (const p of pts) {   // height = share of the time spent asking
+    const share = v => Math.min(1, v / step) * STRIP, h1 = share(p.heat), h2 = share(p.cool), px = x(p.t);
+    if (h1) s += '<rect class="hot" x="' + px + '" y="' + (base - h1) + '" width="' + bw + '" height="' + h1 + '"/>';
+    if (h2) s += '<rect class="cold" x="' + px + '" y="' + (base - h1 - h2) + '" width="' + bw + '" height="' + h2 + '"/>';
+  }
+  let room = "", goal = "", before = null;
+  for (const p of pts) {   // lines stop where nothing was recorded
+    const near = before && p.t - before.t < step * 2.5;
+    if (p.temp != null) room += (near && before.temp != null ? "L" : "M") + x(mid(p)).toFixed(1) + " " + y(p.temp).toFixed(1) + "l0 0";
+    if (p.setpoint != null) goal += (near && before.setpoint != null ? "H" + x(p.t).toFixed(1) + "V" + y(p.setpoint).toFixed(1)
+      : "M" + x(p.t).toFixed(1) + " " + y(p.setpoint).toFixed(1)) + "H" + x(p.t + step).toFixed(1);
+    before = p;
+  }
+  s += '<path class="goal" d="' + goal + '"/><path class="room" d="' + room + '"/>';
+  const last = [...pts].reverse().find(p => p.temp != null);
+  if (last) s += '<circle class="dot" r="4" cx="' + x(mid(last)) + '" cy="' + y(last.temp) + '" stroke="var(--bg)" stroke-width="2"/>' +
+    '<text class="val" x="' + (x(mid(last)) + 8) + '" y="' + (y(last.temp) + 4) + '">' + fmt(last.temp) + '°</text>';
+  s += '<line class="cross" y1="' + T + '" y2="' + base + '" visibility="hidden"/>';
+  box.innerHTML = '<svg height="' + H + '" viewBox="0 0 ' + W + ' ' + H + '" tabindex="0" role="img" aria-label="Room and target temperature. Use the left and right arrow keys to read the values.">' + s + '</svg>';
+  const cross = box.querySelector(".cross");
+  const when = p => (histRange === "day" ? "" : dayName(new Date(p.t * 1000), {weekday:"short", day:"numeric", month:"short"}) + ", ") + clock(p.t) + "–" + clock(p.t + step);
+  addTip(box, pts.length, i => x(mid(pts[i])), i => when(pts[i]), i => {
+    const p = pts[i], out = [[p.temp == null ? "No reading" : fmt(p.temp) + "°", p.temp == null ? "" : "room"], [p.setpoint == null ? "Off" : fmt(p.setpoint) + "°", p.setpoint == null ? "" : "target"]];
+    if (p.heat || !p.cool) out.push([dur(p.heat), "asking for heat"]);
+    if (p.cool) out.push([dur(p.cool), "asking for cooling"]);
+    return out;
+  }, i => {
+    cross.setAttribute("visibility", i < 0 ? "hidden" : "visible");
+    if (i >= 0) { cross.setAttribute("x1", x(mid(pts[i]))); cross.setAttribute("x2", x(mid(pts[i]))); }
+  });
+}
+
+// Over a month the daily ups and downs would hide everything else: one average and one range per day.
+function drawMonth(days) {
+  const box = $("tempChart"), W = box.clientWidth, L = 30, R = 40, T = 12, PLOT = 170, H = T + PLOT + 22;
+  const known = days.filter(d => d.avg != null);
+  if (!known.length) { box.innerHTML = '<div class="empty">Nothing recorded yet for this period.</div>'; return; }
+  const lo = Math.floor(Math.min(...known.map(d => d.min)) - 0.5), hi = Math.ceil(Math.max(...known.map(d => d.max)) + 0.5);
+  const slot = (W - L - R) / days.length, x = i => L + slot * (i + 0.5), y = v => T + (hi - v) / (hi - lo) * PLOT;
+  let s = "", line = "";
+  for (const v of ticks(lo, hi, 5, [1, 2, 5, 10]))
+    s += '<line class="gridline" x1="' + L + '" x2="' + (W - R) + '" y1="' + y(v) + '" y2="' + y(v) + '"/><text x="' + (L - 6) + '" y="' + (y(v) + 4) + '" text-anchor="end">' + v + '°</text>';
+  days.forEach((d, i) => {
+    if (i % 7 === days.length % 7) s += '<text x="' + x(i) + '" y="' + (H - 4) + '" text-anchor="middle">' + dayName(parseDay(d.date), {day:"numeric", month:"short"}) + '</text>';
+    if (d.avg == null) return;
+    const w = Math.max(2, slot - 3), h = Math.max(2, y(d.min) - y(d.max));
+    s += '<rect class="range" x="' + (x(i) - w / 2) + '" y="' + y(d.max) + '" width="' + w + '" height="' + h + '" rx="' + Math.min(3, w / 2, h / 2) + '"/>';
+    line += (i && days[i - 1].avg != null ? "L" : "M") + x(i).toFixed(1) + " " + y(d.avg).toFixed(1) + "l0 0";
+  });
+  const end = days.map(d => d.avg != null).lastIndexOf(true);
+  s += '<path class="room" d="' + line + '"/><circle class="dot" r="4" cx="' + x(end) + '" cy="' + y(days[end].avg) + '" stroke="var(--bg)" stroke-width="2"/>' +
+    '<text class="val" x="' + (x(end) + 8) + '" y="' + (y(days[end].avg) + 4) + '">' + fmt(days[end].avg) + '°</text>' +
+    '<line class="cross" y1="' + T + '" y2="' + (T + PLOT) + '" visibility="hidden"/>';
+  box.innerHTML = '<svg height="' + H + '" viewBox="0 0 ' + W + ' ' + H + '" tabindex="0" role="img" aria-label="Average, lowest and highest temperature per day. Use the left and right arrow keys to read the values.">' + s + '</svg>';
+  const cross = box.querySelector(".cross");
+  addTip(box, days.length, x, i => dayName(parseDay(days[i].date), {weekday:"short", day:"numeric", month:"short"}), i => days[i].avg == null ? [["Not recorded", ""]]
+    : [[fmt(days[i].avg) + "°", "average"], [fmt(days[i].min) + "° to " + fmt(days[i].max) + "°", "lowest to highest"]], i => {
+    cross.setAttribute("visibility", i < 0 ? "hidden" : "visible");
+    if (i >= 0) { cross.setAttribute("x1", x(i)); cross.setAttribute("x2", x(i)); }
+  });
+}
+
+function drawDays(days) {
+  const box = $("barChart"), W = box.clientWidth, L = 30, R = 6, T = 18, PLOT = 110, H = T + PLOT + 20;
+  const total = d => (d.heat || 0) + (d.cool || 0), top = Math.max(...days.map(total)) / 3600;
+  const steps = [0.25, 0.5, 1, 2, 4, 6, 12], step = steps.find(v => top / v <= 3) || 12, hi = Math.max(step, Math.ceil(top / step) * step);
+  const slot = (W - L - R) / days.length, bw = Math.min(24, slot - 2), x = i => L + slot * (i + 0.5), y = h => T + (1 - h / hi) * PLOT;
+  let s = "";
+  for (let v = 0; v <= hi + 1e-9; v += step)
+    s += '<line class="gridline" x1="' + L + '" x2="' + (W - R) + '" y1="' + y(v) + '" y2="' + y(v) + '"/><text x="' + (L - 6) + '" y="' + (y(v) + 4) + '" text-anchor="end">' + (hi < 1 ? v * 60 + "m" : v + "h") + '</text>';
+  s += '<rect class="band" y="' + T + '" height="' + PLOT + '" width="' + slot + '" visibility="hidden"/>';
+  const bar = (cls, i, from, to, round) => {
+    const h = y(from) - y(to), r = round ? Math.min(4, h, bw / 2) : 0, l = x(i) - bw / 2;
+    return '<path class="' + cls + '" d="M' + l + ' ' + y(from) + 'v' + -(h - r) + 'q0 ' + -r + ' ' + r + ' ' + -r + 'h' + (bw - 2 * r) + 'q' + r + ' 0 ' + r + ' ' + r + 'v' + (h - r) + 'z"/>';
+  };
+  const best = days.findIndex(d => total(d) === Math.max(...days.map(total)));
+  days.forEach((d, i) => {
+    const h = (d.heat || 0) / 3600, c = (d.cool || 0) / 3600, gap = h && c ? 2 / PLOT * hi : 0;
+    if (h) s += bar("hot", i, 0, h, !c);
+    if (c) s += bar("cold", i, h + gap, Math.max(h + gap, h + c), true);
+    if (total(d) && (days.length <= 7 || i === best)) s += '<text class="val" x="' + x(i) + '" y="' + (y(h + c) - 5) + '" text-anchor="middle">' + dur(total(d)).replace(" min", "m").replace(" h", "h") + '</text>';
+    const date = parseDay(d.date);
+    if (days.length <= 7 || i % 7 === days.length % 7) s += '<text x="' + x(i) + '" y="' + (H - 4) + '" text-anchor="middle">' + dayName(date, days.length <= 7 ? {weekday:"short"} : {day:"numeric", month:"short"}) + '</text>';
+  });
+  box.innerHTML = '<svg height="' + H + '" viewBox="0 0 ' + W + ' ' + H + '" tabindex="0" role="img" aria-label="Time asking for heating or cooling, per day. Use the left and right arrow keys to read the values.">' + s + '</svg>';
+  const band = box.querySelector(".band");
+  addTip(box, days.length, x, i => dayName(parseDay(days[i].date), {weekday:"short", day:"numeric", month:"short"}), i => {
+    const d = days[i], out = [];
+    if (!d.recorded) return [["Not recorded", ""]];
+    if (d.heat || !d.cool) out.push([dur(d.heat), "asking for heat"]);
+    if (d.cool) out.push([dur(d.cool), "asking for cooling"]);
+    if (d.watched < 23 * 3600) out.push([dur(d.watched), "recorded that day"]);
+    return out;
+  }, i => { band.setAttribute("visibility", i < 0 ? "hidden" : "visible"); if (i >= 0) band.setAttribute("x", x(i) - slot / 2); });
+}
+
+function fillTables(days, cool) {
+  const table = (id, head, rows) => { $(id).innerHTML = "<thead><tr>" + head.map(h => "<th>" + h + "</th>").join("") + "</tr></thead><tbody>" +
+    rows.map(r => "<tr>" + r.map(c => "<td>" + esc(c) + "</td>").join("") + "</tr>").join("") + "</tbody>"; };
+  table("dayTable", ["Day", "Low", "Average", "High", "Heat"].concat(cool ? ["Cooling"] : []), [...days].reverse().map(d => {
+    const deg = v => v == null ? "–" : fmt(v) + "°";
+    return [dayName(parseDay(d.date), {weekday:"short", day:"numeric", month:"short"}), deg(d.min), deg(d.avg), deg(d.max), d.recorded ? dur(d.heat) : "–"]
+      .concat(cool ? [d.recorded ? dur(d.cool) : "–"] : []);
+  }));
+  const rooms = zones.filter(z => isRoom(z) && histData.rooms[key(z)]);
+  table("roomTable", ["Room", "Today", "Average per day"], rooms.map(z => {
+    const r = histData.rooms[key(z)];
+    return [zoneName(z), dur(r.heat + r.cool), r.days ? dur(r.avgHeat + r.avgCool) : "not yet"];
+  }));
+}
+let resizeTimer;
+addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(renderHistory, 150); });
+
 /* ---------- appearance ---------- */
 function markMode() {
   const m = document.documentElement.dataset.mode;
@@ -2453,6 +3074,7 @@ markMode();
 /* ---------- start ---------- */
 load();
 loadPresets();
+let histTurn = 0;      // the history only changes every 5 minutes: refresh it every 2
 let polling = false;   // the previous refresh may still be waiting for the thermostat
 setInterval(async () => {
   if (document.hidden || polling) return;
@@ -2460,6 +3082,7 @@ setInterval(async () => {
   try {
     if (!$("schedTab").hidden) await loadSchedules();
     else if (!$("settingsTab").hidden) await loadSettings(false);
+    else if (!$("historyTab").hidden) { if (++histTurn % 8 === 0 && $("histBody").querySelectorAll(".tip:not([hidden])").length === 0) await loadHistory(); }
     else if (!$("zonesTab").hidden && !busy()) await load();
   } finally { polling = false; }
 }, 15000);

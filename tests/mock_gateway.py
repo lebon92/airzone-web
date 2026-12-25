@@ -64,7 +64,7 @@ class MockGateway:
         self.commands, self.reads = [], []
         self.changing = {}             # (zone, param) -> (old value, time of the command)
         self.zones = {i: {"systemID": 1, "zoneID": i, "name": name, "on": 1, "minTemp": 15, "maxTemp": 30,
-                          "setpoint": 20.0, "roomTemp": room, "mode": 3, "humidity": 0, "units": 0}
+                          "setpoint": 20.0, "roomTemp": room, "mode": 3, "humidity": 0, "units": 0, "air_demand": 0, "floor_demand": 0}
                       for i, name, room in ((1, "Living room", 20.0), (2, "Bedroom", 19.0), (3, "No sensor", 0))}
         self.zones[1]["modes"] = [1, 4, 2, 3, 5]
 

@@ -7,6 +7,7 @@
 /windows.json
 /zones.json
 /runs.json
+/history.db*
 *.bak
 *.damaged
 *.tmp

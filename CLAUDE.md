@@ -11,7 +11,7 @@ automatically). Read it before changing `server.py`. User documentation is in
   TLS, so the app must never encourage exposing it or the app to the
   internet: remote access is via a VPN (Tailscale, WireGuard…).
 - **One file, Python standard library only** (`http.server`, `urllib`,
-  `threading`, `json`). No dependencies, no build step. Keep it that way.
+  `threading`, `json`, `sqlite3`). No dependencies, no build step. Keep it that way.
 - Everything that must happen without a browser open (schedules, boost end,
   window pauses) runs in a **background thread on the server**.
 - Fonts (Big Shoulders Display for numerals, Onest for UI, both OFL 1.1, from
@@ -38,7 +38,8 @@ raw string) → `FONTS` → `main()`.
 - Write: `PUT {base}/hvac` with `{"systemID":s,"zoneID":z, <param>: value}`.
   Params used: `on` (0/1), `setpoint` (float), `mode` (int).
 - Zone fields used: `systemID, zoneID, name, on, roomTemp, setpoint, minTemp,
-  maxTemp, mode, modes, humidity`. Celsius only, `MIN_TEMP`–`MAX_TEMP`
+  maxTemp, mode, modes, humidity, air_demand, floor_demand`. A demand can be
+  reported for a zone that is off: use `zone_demand()`. Celsius only, `MIN_TEMP`–`MAX_TEMP`
   (15–30); `minTemp`/`maxTemp` can be narrower and depend on the mode.
   `roomTemp` 0 means no sensor, never a real temperature.
 - Modes: 1 Stop, 2 Cooling, 3 Heating, 4 Fan, 5 Dry, 7 Auto. The mode is
@@ -64,9 +65,18 @@ raw string) → `FONTS` → `main()`.
   first reads after `CONFIRM_DELAY`, gives up on an attempt after
   `CONFIRM_TIMEOUT`, and resends only what is missing. Until then `_expected`
   makes `list_zones()` return what was sent.
-- **Zones that copy another** (several air outlets in one room): no sensor,
-  commands ignored, main zone copied. `follows_another()` recognises them by
-  their values; not an error for "all zones", `FollowsError` when named.
+- **Extra outlets** (several air outlets in one room): no sensor, commands
+  ignored, main zone copied (on, setpoint and mode) within about 3 s. The gateway
+  doesn't say which zone they belong to, and equal values prove nothing (two
+  rooms are often at the same temperature), so **the user confirms**:
+  - `zoneGroups` {outlet: main}, no chains. `list_zones()` adds `partOf`,
+    `partOfName` and, on the main zone, `outlets`. Outlets get no command, no
+    boost, no window detection and no history.
+  - `learn_groups()` (each sample): a suggestion needs exactly one room that
+    never differed twice in a row, and that changed together with the outlet
+    while the outlet got no command. An outlet that differs from its room for
+    `APART_SECONDS` is separated (`splitZones`). `notGrouped` = refused.
+  - Not grouped yet: `follows_another()` avoids a false "ignored" error.
 - A preset over N zones takes about N seconds per parameter + 3 s; the HTTP
   request waits for it.
 - `GatewayDown` = unreachable, try later. `CommandError` = refused or ignored.
@@ -110,6 +120,10 @@ raw string) → `FONTS` → `main()`.
 - `boosts.json` / `windows.json`: `{key: {name, until (epoch), restore{on,
   setpoint}, setpoint? (boost), drop? + direction? (window)}}`.
 - `zones.json`: remembered zones (above).
+- `history.db`: SQLite, one line per room every `HISTORY_STEP` (5 min): average
+  temperature, target (NULL when off), seconds asking for heat / cooling, seconds
+  recorded. Written by `record_history()`, read by `history_for_page()`. Always
+  close connections (`closing`), or Windows keeps the file locked.
 - `runs.json`: `{schedule id: planned time (epoch) of the last run dealt with}`.
 - Writes are atomic (tmp + fsync + replace). Schedules, presets and settings
   keep a `.bak`, used when the file is damaged. `keep_valid()` leaves out entries
@@ -150,12 +164,12 @@ raw string) → `FONTS` → `main()`.
 
 ## HTTP API
 
-GET: `/` page, `/fonts/<name>.woff2`, `/api/zones` (zones, gatewayError,
+GET: `/api/history?zone=1-3&range=day|week|month`, `/` page, `/fonts/<name>.woff2`, `/api/zones` (zones, gatewayError,
 boosts, windows), `/api/presets`, `/api/schedules` (+ activity, server time),
 `/api/settings` (settings, zones, monitor readings, windows), `/api/backup`
 (attachment).
 
-POST: `/api/zone` (manual change), `/api/zones/forget`, `/api/presets`,
+POST: `/api/zone` (manual change), `/api/zones/forget`, `/api/zones/group {key, main, group}`, `/api/presets`,
 `/api/presets/delete`, `/api/presets/apply` (returns `skipped`),
 `/api/boost {key, setpoint, minutes ∈ 30/60/120/180}`, `/api/boost/cancel`,
 `/api/window/resume`, `/api/schedules`, `/api/schedules/delete`,
@@ -176,7 +190,11 @@ A POST whose `Origin` is not the app's own page is refused with 403
   `localStorage.mode`) and `html[data-scheme]` (light/dark, resolved with
   `prefers-color-scheme` when auto). CSS variables live on `:root` (dark) and
   `:root[data-scheme="light"]`. Wrap localStorage access in try/catch.
-- Card state classes `heat`, `cool`, `off`, `boosted`, `paused`, `offline`
+- `activity(z)` gives the state text and card class from the demand.
+- History screen (`historyTab`, no tab of its own): charts are plain SVG, room
+  line in text colour, `--heat-fill`/`--cool-fill` for demand. Always keep the
+  legend, tooltip (pointer and arrow keys) and table.
+- Card state classes `idle`, `heat`, `cool`, `off`, `boosted`, `paused`, `offline`
   drive the glow (`--glow`) and the state label colour.
 - The glass look relies on `backdrop-filter`, with an `@supports not` fallback.
   Preset chips deliberately have no backdrop-filter (it draws a dark box inside
@@ -196,10 +214,11 @@ A POST whose `Origin` is not the app's own page is refused with 403
 
 ## Ideas not built yet
 
-Temperature history graphs (base for several others); installable PWA with
+Smart start (learn from the history how fast each room
+warms up, and start early enough); showing the zones' `errors`; installable PWA with
 home-screen shortcuts; notifications (e.g. ntfy) for gateway offline, frost
 risk, open window, failed schedule; holiday mode; per-zone temperature limits;
 option to exclude hidden zones from "All zones"; undo after a preset; weekly
 schedule grid; a seasonal heat/cool autopilot; using Fan mode to even out temperatures between rooms; Dry instead
-of Cool on humid days; per-room insulation report from overnight temperature
+of Cool on humid days (needs thermostats that measure humidity); per-room insulation report from overnight temperature
 changes; electricity-tariff-aware pre-heating/pre-cooling; translations.

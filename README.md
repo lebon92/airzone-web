@@ -27,7 +27,8 @@ open-window detection.
 
 | Screen | What you can do |
 |---|---|
-| **Zones** | See each zone's room temperature and humidity; turn it on/off; set the target temperature; change the mode (on the main zone). One-tap preset buttons. **Boost** a zone for 30 min to 3 h, after which it goes back exactly as it was. |
+| **Zones** | See each zone's room temperature and humidity, and whether it is really heating or already at temperature; turn it on/off; set the target temperature; change the mode (on the main zone). One-tap preset buttons. **Boost** a zone for 30 min to 3 h, after which it goes back exactly as it was. |
+| **History** | Temperature and target of each room over a day, a week or a month, and how long it asked for heating or cooling each day. |
 | **Presets** | Named sets of actions, e.g. *Comfort* = all zones on at 21 °C. Comes with Comfort, Night, Away and All off; create your own. |
 | **Schedule** | Run an action at a set time on chosen days: apply a preset, turn on (optionally at a temperature), turn off, or change the temperature. Activity log. |
 | **Settings** | Light / dark / automatic appearance; open-window detection; zone order, names and hiding; gateway address; backup and restore. |
@@ -134,8 +135,23 @@ narrower; the app then uses the nearest temperature the zone accepts.
 
 ### Rooms with several air outlets
 Airzone can list each outlet as a zone. The extra ones have no sensor, ignore
-commands and copy the main zone, so change the main one. You can hide the
-others in **Settings → Zones**.
+commands and copy the main zone. The app can show them as one room, which then
+gets a single card and a single command:
+- **Suggested:** after you change a room's temperature on its own, the app
+  notices which zones follow it and asks whether they are one room. Nothing
+  changes until you say yes.
+- **By hand:** in **Settings → Zones**, choose the main zone under **Part of**.
+
+A preset or schedule made for an extra outlet shows a warning until you edit it.
+If an outlet stops doing the same as its room for 5 minutes, it is shown and
+controlled separately again, and the app tells you.
+
+### History
+Tap **History** on a zone. The app records every room from the moment this
+version starts, one line every 5 minutes, and keeps 400 days (`HISTORY_DAYS`),
+about 25 MB a year for 6 rooms. "Asking for heat" is what the thermostat
+reports; it isn't a measure of the energy used. The history is not part of the
+backup file: copy `history.db` to keep it.
 
 ### Open-window detection
 Off by default; turn it on in **Settings**.
@@ -195,6 +211,7 @@ Environment variables (set them in `compose.yaml` under `environment`):
 | `CONFIRM_TIMEOUT` | `8` | Seconds after which a change counts as ignored |
 | `COMMAND_RETRIES` | `2` | How many times an ignored change is sent again |
 | `CATCH_UP_MINUTES` | `120` | How late a missed schedule may still run |
+| `HISTORY_DAYS` | `400` | How many days of history are kept |
 | `ALLOWED_HOSTS` | *(none)* | Only needed behind a reverse proxy: the name(s) you open the app with, separated by commas, e.g. `heating.example.com` |
 
 ### Data files
@@ -207,6 +224,7 @@ Environment variables (set them in `compose.yaml` under `environment`):
 | `boosts.json`, `windows.json` | Boosts and window pauses currently running |
 | `zones.json` | Every zone seen, with its last readings (keeps offline zones visible) |
 | `runs.json` | When each schedule last ran, to notice missed ones |
+| `history.db` | Temperatures and heating demand (SQLite) |
 | `*.bak`, `*.damaged` | Previous version of a file, used if it gets damaged; copy of a damaged file |
 
 ## Troubleshooting

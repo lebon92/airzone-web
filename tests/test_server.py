@@ -5,6 +5,7 @@
 import importlib.util
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from contextlib import closing
 from datetime import datetime, timedelta
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -229,6 +231,189 @@ class FollowingZone(AppTest):
         code, answer = self.preset({"zone": "all", "action": "setpoint", "setpoint": 21})
         self.assertEqual(code, 502)
         self.assertIn("No sensor: the thermostat ignored", answer["error"])
+
+
+class Status(AppTest):
+    def demand(self, **fields):
+        gateway.zones[1].update(fields)
+        self.app._page_zones = None
+        return self.ok("/api/zones")["zones"][0]["demand"]
+
+    def test_what_the_zone_is_really_doing(self):
+        self.assertEqual(self.demand(), "")
+        self.assertEqual(self.demand(air_demand=1), "heat")
+        self.assertEqual(self.demand(air_demand=0, floor_demand=1), "heat")
+        self.assertEqual(self.demand(mode=2), "cool")
+        self.assertEqual(self.demand(on=0), "")   # a real gateway reports a demand for some zones that are off
+        del gateway.zones[1]["air_demand"], gateway.zones[1]["floor_demand"]
+        self.assertIsNone(self.demand(on=1))
+
+
+class Rooms(AppTest):
+    """Zone 3 is an extra air outlet of zone 1."""
+
+    def setUp(self):
+        super().setUp()
+        gateway.follow = {3: 1}
+        self.ok("/api/zones")
+
+    def tick(self, times=1):
+        """The background check, long enough after the last command."""
+        for _ in range(times):
+            self.app._last_write = time.monotonic() - 60
+            self.app.monitor_tick()
+
+    def questions(self):
+        self.app._page_zones = None
+        return [(q["key"], q["main"], q["kind"]) for q in self.ok("/api/zones")["questions"]]
+
+    def group(self):
+        self.ok("/api/settings", {"zoneGroups": {"1-3": "1-1"}})
+
+    def by_hand(self, zone, **values):
+        """A change made on the wall thermostat."""
+        gateway.zones[zone].update(values)
+        for copy, main in gateway.follow.items():
+            if main == zone:
+                gateway.zones[copy].update(values)
+
+    def test_suggested_once_only_one_room_is_possible(self):
+        self.tick()
+        self.assertEqual(self.questions(), [])      # same values as both rooms
+        self.by_hand(1, setpoint=21.0)
+        self.tick()
+        self.assertEqual(self.questions(), [])      # zone 2 may only be late
+        self.tick()
+        self.assertEqual(self.questions(), [("1-3", "1-1", "suggest")])
+
+    def test_changing_everything_at_once_proves_nothing(self):
+        self.tick()
+        self.ok("/api/presets/apply", {"id": "comfort"})
+        self.tick(3)
+        self.assertEqual(self.questions(), [])
+
+    def test_answers(self):
+        self.tick()
+        self.by_hand(1, setpoint=21.0)
+        self.tick(2)
+        self.ok("/api/zones/group", {"key": "1-3", "main": "1-1", "group": False})
+        self.tick(2)
+        self.assertEqual(self.questions(), [])
+        self.ok("/api/zones/group", {"key": "1-3", "main": "1-1", "group": True})
+        zones = {z["zoneID"]: z for z in self.app.list_zones()}
+        self.assertEqual((zones[3]["partOf"], zones[1]["outlets"], zones[2]["outlets"]), ("1-1", 2, 1))
+        self.ok("/api/settings", {"zoneGroups": {}})   # separated again by hand: not suggested again
+        self.by_hand(1, setpoint=22.0)
+        self.tick(3)
+        self.assertEqual(self.questions(), [])
+
+    def test_only_the_main_zone_gets_commands(self):
+        self.group()
+        self.ok("/api/presets/apply", {"id": "alloff"})
+        self.assertEqual({c["zoneID"] for c in gateway.commands}, {1, 2})
+        self.assertEqual(gateway.zones[3]["on"], 0)
+
+    def test_outlet_can_not_be_controlled_alone(self):
+        self.group()
+        for path, body in (("/api/zone", {"systemID": 1, "zoneID": 3, "on": 0}),
+                           ("/api/boost", {"key": "1-3", "setpoint": 22, "minutes": 30})):
+            code, answer = self.call(path, body)
+            self.assertEqual((code, answer["error"]),
+                             (400, "No sensor is an outlet of Living room: choose Living room instead"))
+        p = self.ok("/api/presets", {"name": "x", "rules": [{"zone": "1-3", "action": "off"}, {"zone": "1-2", "action": "off"}]})
+        code, answer = self.call("/api/presets/apply", {"id": p["preset"]["id"]})
+        self.assertIn("choose Living room", answer["error"])
+        self.assertEqual([gateway.zones[i]["on"] for i in (1, 2, 3)], [1, 0, 1])   # the room itself is not turned off
+
+    def test_outlet_that_stops_following_is_shown_again(self):
+        self.group()
+        self.tick()
+        gateway.follow = {}
+        gateway.zones[3]["on"] = 0
+        self.tick()
+        self.assertEqual(self.app.load_settings()["zoneGroups"], {"1-3": "1-1"})
+        self.app._apart["1-3"] -= self.app.APART_SECONDS
+        self.tick()
+        self.assertEqual(self.app.load_settings()["zoneGroups"], {})
+        self.assertEqual(self.questions(), [("1-3", "1-1", "split")])
+        self.ok("/api/presets/apply", {"id": "comfort"})
+        self.assertEqual(gateway.zones[3]["on"], 1)   # controlled again
+        self.ok("/api/zones/group", {"key": "1-3", "main": "1-1", "group": False})
+        self.assertEqual(self.questions(), [])
+
+    def test_several_rooms_and_no_chains(self):
+        self.ok("/api/settings", {"zoneGroups": {"1-3": "1-1", "1-7": "1-2", "1-8": "1-2"}})
+        self.assertEqual(self.call("/api/settings", {"zoneGroups": {"1-3": "1-1", "1-1": "1-2"}})[0], 400)
+        self.assertEqual(self.call("/api/settings", {"zoneGroups": {"1-3": "1-3"}})[0], 400)
+        self.assertEqual(len(self.app.load_settings()["zoneGroups"]), 3)
+
+    def test_groups_are_in_the_backup(self):
+        self.group()
+        backup = self.ok("/api/backup")
+        self.ok("/api/settings", {"zoneGroups": {}})
+        self.ok("/api/backup/restore", backup)
+        self.assertEqual(self.app.load_settings()["zoneGroups"], {"1-3": "1-1"})
+
+
+class History(AppTest):
+    def rows(self):
+        with closing(self.app.history_db()) as db:
+            return db.execute("SELECT zone, temp, setpoint, heat_s, watched_s FROM history ORDER BY t, zone").fetchall()
+
+    def record(self, start, minutes):
+        for i in range(minutes):
+            self.app.record_history(self.app.list_zones(), start + i * 60)
+
+    def test_five_minutes_become_one_line_per_room(self):
+        self.ok("/api/settings", {"zoneGroups": {"1-3": "1-1"}})
+        gateway.zones[1]["air_demand"] = 1
+        gateway.zones[2]["on"] = 0
+        start = int(time.time()) // 300 * 300 - 3600
+        self.record(start - 60, 7)   # one minute before, then 5 full minutes, then the next line begins
+        self.assertEqual(self.rows()[-2:], [("1-1", 20.0, 20.0, 300.0, 300.0), ("1-2", 19.0, None, 0.0, 300.0)])
+
+    def test_an_outage_is_not_counted(self):
+        gateway.zones[1]["air_demand"] = 1
+        start = int(time.time()) // 300 * 300 - 7200
+        for later in (0, 3600, 3900):
+            self.record(start + later, 1)
+        self.assertEqual([r[4] for r in self.rows() if r[0] == "1-1"], [0.0, 120.0])
+
+    def test_restart_within_the_same_five_minutes_adds_up(self):
+        bucket = {"start": 600, "zones": {"1-1": {"temps": [20.0], "setpoint": 20.0, "heat": 60.0, "cool": 0.0, "watched": 120.0}}}
+        self.app._last_prune = time.time()
+        self.app.save_history(bucket, time.time())
+        self.app.save_history(bucket, time.time())
+        self.assertEqual(self.rows(), [("1-1", 20.0, 20.0, 120.0, 240.0)])
+
+    def test_page(self):
+        now = int(time.time()) // 300 * 300
+        with closing(self.app.history_db()) as db, db:
+            db.executemany("INSERT INTO history VALUES ('1-1', ?, 20.5, 21, 150, 0, 300)",
+                           [(t,) for t in range(now - 9 * 86400, now, 300)])
+        for span, points in (("day", 288), ("week", 336), ("month", 108)):
+            h = self.ok(f"/api/history?zone=1-1&range={span}")
+            self.assertAlmostEqual(len(h["points"]), points, delta=2)
+        h = self.ok("/api/history?zone=1-1&range=week")
+        self.assertEqual((h["points"][5]["temp"], h["points"][5]["setpoint"], h["points"][5]["heat"]), (20.5, 21, 900))
+        self.assertEqual(h["days"][-1]["date"], datetime.now().strftime("%Y-%m-%d"))
+        self.assertAlmostEqual(h["rooms"]["1-1"]["avgHeat"], 12 * 3600, delta=3600)   # a day can last 23 or 25 h
+        self.assertEqual(h["rooms"]["1-1"]["days"], 7)
+        for bad in ("zone=1-1&range=year", "zone=x", ""):
+            self.assertEqual(self.call("/api/history?" + bad)[0], 400)
+
+    def test_old_lines_are_removed(self):
+        with closing(self.app.history_db()) as db, db:
+            db.execute("INSERT INTO history VALUES ('1-1', 1000, 20, 20, 0, 0, 300)")
+        self.app.save_history({"start": int(time.time()), "zones": {}}, time.time())
+        self.assertEqual(self.rows(), [])
+
+    def test_damaged_history_starts_again(self):
+        (self.data / "history.db").write_bytes(b"not a database, " * 500)
+        self.app.monitor_tick()   # never stops the background checks
+        self.app.save_history({"start": 600, "zones": {}}, time.time())
+        self.assertEqual(self.rows(), [])
+        self.assertTrue((self.data / "history.damaged").exists())
 
 
 class Boost(AppTest):
